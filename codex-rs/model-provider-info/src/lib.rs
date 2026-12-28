@@ -12,6 +12,7 @@ use codex_client::OPENAI_ORGANIZATION_HEADER;
 use codex_client::OPENAI_PROJECT_HEADER;
 use codex_client::Provider as ApiProvider;
 use codex_client::RetryConfig as ApiRetryConfig;
+pub use codex_client::is_azure_provider_name;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::config_types::ModelProviderAuthInfo;
 use codex_protocol::error::CodexErr;
@@ -42,6 +43,7 @@ pub use capabilities::RemoteCompactionSupport;
 pub use gateway_oauth::GatewayOAuthConfig;
 pub use gateway_oauth::GatewayOAuthDelivery;
 pub use gateway_oauth::GatewayOAuthSettings;
+pub use gateway_oauth::OpenAiDelivery;
 pub use oauth_session::OAuthCredentialsStore;
 pub use oauth_session::OAuthSessionConfig;
 
@@ -95,6 +97,9 @@ pub const AMAZON_BEDROCK_GPT_5_5_MODEL_ID: &str = "openai.gpt-5.5";
 pub const AMAZON_BEDROCK_GPT_5_6_SOL_MODEL_ID: &str = "openai.gpt-5.6-sol";
 pub const AMAZON_BEDROCK_GPT_6_1_SOL_MODEL_ID: &str = "openai.gpt-6.1-sol";
 pub const AMAZON_BEDROCK_GPT_6_1_TERRA_MODEL_ID: &str = "openai.gpt-6.1-terra";
+pub const AMAZON_BEDROCK_GPT_6_2_ASTRA_MODEL_ID: &str = "openai.gpt-6.2-astra";
+pub const AMAZON_BEDROCK_GPT_6_2_SOL_MODEL_ID: &str = "openai.gpt-6.2-sol";
+pub const AMAZON_BEDROCK_GPT_6_3_ASTRA_MODEL_ID: &str = "openai.gpt-6.3-astra";
 pub const AMAZON_BEDROCK_GPT_6_SOL_MODEL_ID: &str = "openai.gpt-6-sol";
 pub const AMAZON_BEDROCK_GPT_6_LUNA_MODEL_ID: &str = "openai.gpt-6-luna";
 pub const AMAZON_BEDROCK_GPT_6_ASTRA_MODEL_ID: &str = "openai.gpt-6-astra";
@@ -165,6 +170,10 @@ pub struct ModelProviderInfo {
     /// Setting this URL does not grant catalog access or guarantee that the endpoint
     /// accepts a regional API key. Existing discovery gates and entitlement checks apply.
     pub model_catalog_url: Option<RedactedString>,
+    /// Full URL of the provider's current-user spend endpoint (typically /v1/usage/me).
+    /// Only configure a trusted endpoint. Reads use the provider's credentials.
+    /// When omitted, account/rateLimits/read keeps its existing account backend.
+    pub usage_url: Option<RedactedString>,
     /// Environment variable that stores the user's API key for this provider.
     pub env_key: Option<String>,
 
@@ -177,7 +186,9 @@ pub struct ModelProviderInfo {
     pub experimental_bearer_token: Option<RedactedString>,
     /// Command-backed bearer-token configuration for this provider.
     pub auth: Option<ModelProviderAuthInfo>,
-    /// Gateway access token from OAuth or a credential export command.
+    /// OAuth settings, a table of named OAuth sign-ins, or a credential export command.
+    /// Named sign-ins send distinct headers for model discovery and inference. When
+    /// usage_url is configured, name the gateway's own sign-in gateway_sso.
     pub gateway_oauth: Option<GatewayOAuthConfig>,
     /// AWS SigV4 auth configuration for this provider.
     pub aws: Option<ModelProviderAwsAuthInfo>,
@@ -210,8 +221,9 @@ pub struct ModelProviderInfo {
     pub request_max_retries: Option<u64>,
     /// Number of times to retry reconnecting a dropped streaming response before failing.
     pub stream_max_retries: Option<u64>,
-    /// Idle timeout (in milliseconds) to wait for activity on a streaming response before treating
-    /// the connection as lost.
+    /// Maximum time (in milliseconds) to wait for activity on a streaming response.
+    /// For Responses over HTTP, this also limits the total time per attempt to upload
+    /// the request, wait for headers, and read any error body.
     pub stream_idle_timeout_ms: Option<u64>,
     /// Maximum time (in milliseconds) to wait for a websocket connection attempt before treating
     /// it as failed.
@@ -356,6 +368,12 @@ other non-default provider fields are not supported"
     pub fn validate(&self) -> std::result::Result<(), String> {
         if self.is_gcp() {
             self.validate_gcp_credential_file()?;
+        }
+        if let Some(url) = &self.usage_url {
+            codex_http_client::validate_endpoint_url(url, "usage_url")?;
+            if uses_builtin_auth(&self.name) {
+                return Err("usage_url requires a custom provider".into());
+            }
         }
         if let Some(gateway) = &self.gateway_oauth {
             gateway.validate(self)?;
@@ -573,6 +591,7 @@ other non-default provider fields are not supported"
             name: OPENAI_PROVIDER_NAME.into(),
             base_url,
             model_catalog_url: None,
+            usage_url: None,
             env_key: None,
             env_key_instructions: None,
             experimental_bearer_token: None,
@@ -626,6 +645,7 @@ other non-default provider fields are not supported"
             // endpoint override.
             base_url: None,
             model_catalog_url: None,
+            usage_url: None,
             env_key: None,
             env_key_instructions: None,
             experimental_bearer_token: None,
@@ -672,6 +692,7 @@ other non-default provider fields are not supported"
             name: GCP_PROVIDER_NAME.into(),
             base_url: None,
             model_catalog_url: None,
+            usage_url: None,
             env_key: None,
             env_key_instructions: None,
             experimental_bearer_token: None,
@@ -752,6 +773,17 @@ pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
 
 pub const LMSTUDIO_OSS_PROVIDER_ID: &str = "lmstudio";
 pub const OLLAMA_OSS_PROVIDER_ID: &str = "ollama";
+
+/// Whether the provider name selects built-in authentication, even with a custom ID.
+pub fn uses_builtin_auth(name: &str) -> bool {
+    matches!(
+        name,
+        OPENAI_PROVIDER_NAME
+            | AMAZON_BEDROCK_PROVIDER_NAME
+            | AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME
+            | GCP_PROVIDER_NAME
+    )
+}
 
 /// Built-in default provider list.
 pub fn built_in_model_providers(
@@ -919,6 +951,7 @@ pub fn create_oss_provider_with_base_url(base_url: &str, wire_api: WireApi) -> M
         name: "gpt-oss".into(),
         base_url: Some(base_url.into()),
         model_catalog_url: None,
+        usage_url: None,
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,

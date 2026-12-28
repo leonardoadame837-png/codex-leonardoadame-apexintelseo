@@ -5,6 +5,8 @@ use crate::events::shared::log_event;
 use crate::events::shared::trace_event;
 use crate::metrics::API_CALL_COUNT_METRIC;
 use crate::metrics::API_CALL_DURATION_METRIC;
+use crate::metrics::EXEC_COMMAND_COUNT_METRIC;
+use crate::metrics::EXEC_COMMAND_DURATION_TOTAL_METRIC;
 use crate::metrics::MULTI_AGENT_SPAWN_FAILURE_METRIC;
 use crate::metrics::MULTI_AGENT_SPAWN_PHASE_DURATION_METRIC;
 use crate::metrics::MetricsClient;
@@ -61,6 +63,8 @@ use codex_protocol::protocol::TokenUsage;
 use codex_protocol::user_input::UserInput;
 use eventsource_stream::Event as StreamEvent;
 use eventsource_stream::EventStreamError as StreamError;
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::Histogram;
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use reqwest::Error;
 use reqwest::Response;
@@ -110,6 +114,8 @@ pub struct SessionTelemetryMetadata {
     pub(crate) user_id: Option<String>,
     pub(crate) account_email: Option<String>,
     pub(crate) originator: String,
+    pub(crate) client_name: Option<String>,
+    pub(crate) client_version: Option<String>,
     pub(crate) product_sku: Option<&'static str>,
     pub(crate) service_name: Option<String>,
     pub(crate) session_source: String,
@@ -124,6 +130,7 @@ pub struct SessionTelemetryMetadata {
 
 #[derive(Debug, Clone)]
 pub struct SessionTelemetry {
+    world_state_contributor_duration: Histogram<f64>,
     tool_result_log_config: ToolResultLogConfig,
     log_sse_deltas: bool,
     pub(crate) metadata: SessionTelemetryMetadata,
@@ -161,6 +168,12 @@ impl SessionTelemetry {
 
     pub fn with_auth_env(mut self, auth_env: AuthEnvTelemetryMetadata) -> Self {
         self.metadata.auth_env = auth_env;
+        self
+    }
+
+    pub fn with_app_server_client(mut self, name: Option<String>, version: Option<String>) -> Self {
+        self.metadata.client_name = name;
+        self.metadata.client_version = version;
         self
     }
 
@@ -215,6 +228,11 @@ impl SessionTelemetry {
         }
     }
 
+    /// Whether this session currently has an active metrics exporter.
+    pub fn metrics_enabled(&self) -> bool {
+        self.metrics.as_ref().is_some_and(MetricsClient::is_active)
+    }
+
     pub fn counter(&self, name: &str, inc: i64, tags: &[(&str, &str)]) {
         let res: MetricsResult<()> = (|| {
             let Some(metrics) = &self.metrics else {
@@ -266,6 +284,19 @@ impl SessionTelemetry {
         if let Err(e) = res {
             tracing::warn!("metrics histogram [{name}] failed: {e}");
         }
+    }
+
+    pub fn record_world_state_wait(&self, contributor: &'static str, duration: Duration) {
+        self.world_state_contributor_duration.record(
+            duration.as_secs_f64() * 1000.0,
+            &[
+                KeyValue::new("contributor", contributor),
+                KeyValue::new(
+                    "product_sku",
+                    self.metadata.product_sku.unwrap_or("unknown"),
+                ),
+            ],
+        );
     }
 
     pub fn record_duration(&self, name: &str, duration: Duration, tags: &[(&str, &str)]) {
@@ -620,6 +651,14 @@ impl SessionTelemetry {
                 }
             });
         Self {
+            // Use the host's histogram view for the first-sample latency distribution.
+            world_state_contributor_duration: opentelemetry::global::meter("codex")
+                .f64_histogram("codex.turn.first_sample.world_state_contributor_duration_ms")
+                .with_description(
+                    "Time spent awaiting a world-state contributor before first sampling.",
+                )
+                .with_unit("ms")
+                .build(),
             tool_result_log_config: ToolResultLogConfig::default(),
             log_sse_deltas: true,
             metadata: SessionTelemetryMetadata {
@@ -631,6 +670,8 @@ impl SessionTelemetry {
                 user_id: None,
                 account_email,
                 originator: sanitize_metric_tag_value(originator.as_str()),
+                client_name: None,
+                client_version: None,
                 product_sku: None,
                 service_name: None,
                 session_source: session_source.to_string(),
@@ -1334,6 +1375,20 @@ impl SessionTelemetry {
             Err(error) => (error.to_string(), false),
         };
 
+        if tool_name.is_default_namespace() && tool_name.name == "exec_command" {
+            // Use the full handler interval: shell setup/startup and command work until
+            // exit or the first yield. Direct tool_result_with_tags calls also report
+            // pre-handler rejections, which must not become zero-latency samples here.
+            let mut tags = extra_tags.to_vec();
+            tags.push(("success", if success { "true" } else { "false" }));
+            if let Some(product_sku) = self.metadata.product_sku {
+                tags.push(("product_sku", product_sku));
+            }
+            let duration_ms = duration.as_millis().min(i64::MAX as u128) as i64;
+            self.counter(EXEC_COMMAND_DURATION_TOTAL_METRIC, duration_ms, &tags);
+            self.counter(EXEC_COMMAND_COUNT_METRIC, /*inc*/ 1, &tags);
+        }
+
         self.tool_result_with_tags(
             tool_name,
             call_id,
@@ -1469,6 +1524,7 @@ impl SessionTelemetry {
             ResponseEvent::ServerReasoningIncluded(_) => "server_reasoning_included".into(),
             ResponseEvent::RateLimits(_) => "rate_limits".into(),
             ResponseEvent::ModelsEtag(_) => "models_etag".into(),
+            ResponseEvent::ModelEtag(_) => "model_etag".into(),
         }
     }
 

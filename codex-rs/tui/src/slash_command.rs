@@ -44,7 +44,9 @@ pub enum SlashCommand {
     Plan,
     Voice,
     Goal,
+    Persistent,
     Agents,
+    Dot,
     Side,
     Btw,
     Copy,
@@ -55,6 +57,8 @@ pub enum SlashCommand {
     Mention,
     Status,
     Daemon,
+    #[strum(to_string = "rc", serialize = "remote")]
+    Rc,
     Warnings,
     Cd,
     #[strum(to_string = "pwd", serialize = "cwd")]
@@ -88,6 +92,12 @@ pub enum SlashCommand {
     MemoryUpdate,
 }
 
+enum DuringTask {
+    Run,
+    Queue,
+    Disable,
+}
+
 impl SlashCommand {
     /// User-visible description shown in the popup.
     pub fn description(self) -> &'static str {
@@ -118,11 +128,15 @@ impl SlashCommand {
             SlashCommand::Import => "import setup, this project, and recent chats from Claude Code",
             SlashCommand::Hooks => "view and manage lifecycle hooks",
             SlashCommand::Daemon => "Manage the local background server",
+            SlashCommand::Rc => "manage remote control for the local background server",
             SlashCommand::Warnings => "view retained warnings and diagnostic details",
             SlashCommand::Status => "show current session configuration and token usage",
             SlashCommand::Cd => "change the current working directory",
             SlashCommand::Pwd => "show the current working directory",
-            SlashCommand::Usage => "view account usage or use a usage limit reset",
+            SlashCommand::Usage if crate::analytics::member_usage_hidden() => {
+                "use a usage limit reset"
+            }
+            SlashCommand::Usage => "view ChatGPT account analytics",
             SlashCommand::DebugConfig => "show config layers and requirement sources for debugging",
             SlashCommand::Title => "configure which items appear in the terminal title",
             SlashCommand::Statusline => "configure which items appear in the status line",
@@ -140,7 +154,9 @@ impl SlashCommand {
             }
             SlashCommand::Plan => "switch to Plan mode",
             SlashCommand::Voice => "start or stop voice; use /voice settings to choose a voice",
+            SlashCommand::Persistent => "enable persistent mode",
             SlashCommand::Goal => "set or view the goal for a long-running task",
+            SlashCommand::Dot => "open your Dot conversation",
             SlashCommand::Agents => "open the agent command center",
             SlashCommand::MultiAgents => "switch between this session's subagents",
             SlashCommand::Side | SlashCommand::Btw => "start a side conversation",
@@ -196,6 +212,7 @@ impl SlashCommand {
                 | SlashCommand::Side
                 | SlashCommand::Btw
                 | SlashCommand::Resume
+                | SlashCommand::Rc
         )
     }
 
@@ -204,6 +221,8 @@ impl SlashCommand {
         matches!(
             self,
             SlashCommand::Copy
+                | SlashCommand::Archive
+                | SlashCommand::Dot
                 | SlashCommand::Agents
                 | SlashCommand::Export
                 | SlashCommand::Raw
@@ -211,6 +230,7 @@ impl SlashCommand {
                 | SlashCommand::Mention
                 | SlashCommand::Status
                 | SlashCommand::Daemon
+                | SlashCommand::Rc
                 | SlashCommand::Warnings
                 | SlashCommand::Pwd
                 | SlashCommand::Usage
@@ -219,10 +239,28 @@ impl SlashCommand {
         )
     }
 
+    /// Switching away from a running turn requires a resumable source thread.
+    pub(crate) fn switches_session(self) -> bool {
+        matches!(self, Self::New | Self::Resume | Self::Clear | Self::Fork)
+    }
+
+    /// These commands start a turn or change how the next turn runs.
+    pub(crate) fn queues_during_task(self) -> bool {
+        matches!(self.during_task(), DuringTask::Queue)
+    }
+
     /// Whether dispatch needs thread state to validate this command before consuming its draft.
     /// The composer must defer busy-state rejection and draft clearing for these commands.
     pub(crate) fn requires_dispatch_validation(self) -> bool {
-        matches!(self, SlashCommand::Fork | SlashCommand::Review)
+        self.switches_session() || self.queues_during_task()
+    }
+
+    /// Commands the TUI can handle locally while disconnected from its app server.
+    pub(crate) fn available_when_disconnected(self) -> bool {
+        matches!(
+            self,
+            Self::Warnings | Self::Config | Self::Rc | Self::Feedback | Self::Quit | Self::Exit
+        )
     }
 
     /// Commands that do not require a writable current thread. The server must still be connected.
@@ -232,11 +270,13 @@ impl SlashCommand {
             SlashCommand::New
                 | SlashCommand::Clear
                 | SlashCommand::Resume
+                | SlashCommand::Dot
                 | SlashCommand::Agents
                 | SlashCommand::MultiAgents
                 | SlashCommand::Quit
                 | SlashCommand::Exit
                 | SlashCommand::Status
+                | SlashCommand::Rc
                 | SlashCommand::Warnings
                 | SlashCommand::DebugConfig
                 | SlashCommand::Pwd
@@ -246,46 +286,51 @@ impl SlashCommand {
         )
     }
 
-    /// Whether this command can be run while a task is in progress.
+    /// Whether the command can be submitted while a task is in progress.
     pub fn available_during_task(self) -> bool {
+        !matches!(self.during_task(), DuringTask::Disable)
+    }
+
+    fn during_task(self) -> DuringTask {
         match self {
-            SlashCommand::New
-            | SlashCommand::Delete
-            | SlashCommand::Fork
-            | SlashCommand::Worktree
-            | SlashCommand::Init
-            | SlashCommand::Compact
-            | SlashCommand::Recap
-            | SlashCommand::Export
-            | SlashCommand::Keymap
-            | SlashCommand::Tui
-            | SlashCommand::Vim
-            | SlashCommand::ElevateSandbox
-            | SlashCommand::Experimental
-            | SlashCommand::Memories
-            | SlashCommand::Import
+            SlashCommand::Compact
             | SlashCommand::Review
             | SlashCommand::Plan
+            | SlashCommand::Init => DuringTask::Queue,
+            SlashCommand::Worktree
+            | SlashCommand::ElevateSandbox
+            | SlashCommand::Import
             | SlashCommand::Cd
-            | SlashCommand::Clear
-            | SlashCommand::Logout
             | SlashCommand::MemoryDrop
-            | SlashCommand::MemoryUpdate => false,
+            | SlashCommand::MemoryUpdate => DuringTask::Disable,
             SlashCommand::Diff
             | SlashCommand::Archive
+            | SlashCommand::Delete
+            | SlashCommand::Logout
+            | SlashCommand::Recap
+            | SlashCommand::Export
+            | SlashCommand::Clear
+            | SlashCommand::Fork
+            | SlashCommand::New
             | SlashCommand::Resume
             | SlashCommand::Model
             | SlashCommand::Presets
             | SlashCommand::Daybreak
             | SlashCommand::Permissions
+            | SlashCommand::Keymap
+            | SlashCommand::Vim
+            | SlashCommand::Experimental
+            | SlashCommand::Memories
             | SlashCommand::Copy
             | SlashCommand::Raw
+            | SlashCommand::Tui
             | SlashCommand::Rename
             | SlashCommand::Mention
             | SlashCommand::Skills
             | SlashCommand::Hooks
             | SlashCommand::Status
             | SlashCommand::Daemon
+            | SlashCommand::Rc
             | SlashCommand::Warnings
             | SlashCommand::Pwd
             | SlashCommand::Usage
@@ -294,6 +339,7 @@ impl SlashCommand {
             | SlashCommand::Stop
             | SlashCommand::App
             | SlashCommand::Goal
+            | SlashCommand::Persistent
             | SlashCommand::Voice
             | SlashCommand::Mcp
             | SlashCommand::Apps
@@ -306,11 +352,15 @@ impl SlashCommand {
             | SlashCommand::Quit
             | SlashCommand::Exit
             | SlashCommand::Side
-            | SlashCommand::Btw => true,
-            SlashCommand::Rollout => true,
-            SlashCommand::TestApproval => true,
-            SlashCommand::Agents | SlashCommand::MultiAgents => true,
-            SlashCommand::Config | SlashCommand::Theme | SlashCommand::Pets => false,
+            | SlashCommand::Btw
+            | SlashCommand::Rollout
+            | SlashCommand::TestApproval
+            | SlashCommand::Dot
+            | SlashCommand::Agents
+            | SlashCommand::MultiAgents
+            | SlashCommand::Config
+            | SlashCommand::Theme
+            | SlashCommand::Pets => DuringTask::Run,
         }
     }
 

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use codex_core::config::Config;
-use codex_core::context::ContextualUserFragment;
 use codex_core::context::MemoryContextFragment;
 use codex_extension_api::ConfigContributor;
 use codex_extension_api::ContentItemKind;
@@ -10,9 +9,11 @@ use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::PromptFragment;
+use codex_extension_api::PromptSlot;
 use codex_extension_api::ThreadLifecycleContributor;
 use codex_extension_api::ThreadStartInput;
 use codex_extension_api::ToolContributor;
+use codex_extension_api::ToolExecutor;
 use codex_features::Feature;
 use codex_otel::MetricsClient;
 use codex_protocol::MemoryVersion;
@@ -58,6 +59,7 @@ impl ContextContributor for MemoriesExtension {
         &'a self,
         _session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
+        _step_store: &'a ExtensionData,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<PromptFragment>> + Send + 'a>> {
         Box::pin(async move {
             let Some(config) = thread_store.get::<MemoriesExtensionConfig>() else {
@@ -72,34 +74,26 @@ impl ContextContributor for MemoriesExtension {
             else {
                 return Vec::new();
             };
-            let instructions = match config.version {
-                MemoryVersion::V1 => vec![instructions],
+            match config.version {
+                MemoryVersion::V1 => vec![PromptFragment::developer_policy(
+                    instructions,
+                    ContentItemKind(MemoryContextFragment::READ_INSTRUCTIONS_KIND.to_string()),
+                )],
                 MemoryVersion::V2 => {
                     // Keep the complete summary while respecting each fragment's byte cap.
                     let mut remaining = instructions.as_str();
                     let mut fragments = Vec::new();
                     while !remaining.is_empty() {
                         let end = remaining.floor_char_boundary(remaining.len().min(8_900));
-                        fragments.push(
-                            MemoryContextFragment::ReadInstructions(remaining[..end].to_string())
-                                .render()
-                                .into_text()
-                                .unwrap_or_default(),
-                        );
+                        fragments.push(PromptFragment::from_fragment(
+                            PromptSlot::DeveloperPolicy,
+                            &MemoryContextFragment::ReadInstructions(remaining[..end].to_string()),
+                        ));
                         remaining = &remaining[end..];
                     }
                     fragments
                 }
-            };
-            instructions
-                .into_iter()
-                .map(|instructions| {
-                    PromptFragment::developer_policy(
-                        instructions,
-                        ContentItemKind(MemoryContextFragment::READ_INSTRUCTIONS_KIND.to_string()),
-                    )
-                })
-                .collect()
+            }
         })
     }
 }
@@ -139,9 +133,7 @@ impl ToolContributor for MemoriesExtension {
         &self,
         _session_store: &ExtensionData,
         thread_store: &ExtensionData,
-    ) -> Vec<
-        Arc<dyn for<'call> codex_extension_api::ToolExecutor<codex_extension_api::ToolCall<'call>>>,
-    > {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         let Some(config) = thread_store.get::<MemoriesExtensionConfig>() else {
             return Vec::new();
         };

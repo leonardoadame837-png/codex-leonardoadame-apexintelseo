@@ -1,3 +1,4 @@
+use codex_core_api::CompositePluginProvider;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -156,6 +157,7 @@ async fn run_main(arg0_paths: Arg0DispatchPaths) -> anyhow::Result<()> {
         &config,
         startup,
         CodexAppsToolsCache::default(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
         SessionSource::Exec,
         environment_manager,
         Arc::new(extensions.build()),
@@ -257,6 +259,7 @@ async fn new_config(
         async_compaction_threshold_percent: 65,
         model_provider_id,
         model_provider,
+        guardian_model_provider: None,
         personality: None,
         permissions: Permissions::from_approval_and_profile(
             Constrained::allow_any(AskForApproval::Never),
@@ -277,6 +280,7 @@ async fn new_config(
         guardian_extra_policy: None,
         guardian_policy_template: None,
         guardian_transcript_mode: Default::default(),
+        guardian_v3: None,
         guardian_sync_elastic_budget: None,
         guardian_async_elastic_budget: None,
         guardian_conversation_history_prompt: None,
@@ -288,6 +292,7 @@ async fn new_config(
         include_collaboration_mode_instructions: false,
         include_skill_instructions: false,
         skill_max_context_tokens: None,
+        skill_catalog_layout: Default::default(),
         cloud_skill_enabled: false,
         orchestrator_mcp_enabled: false,
         include_environment_context: false,
@@ -361,7 +366,7 @@ async fn new_config(
         allow_persistent_dynamic_tool_updates: false,
         extra_config: None,
         file_opener: UriBasedFileOpener::VsCode,
-        mcp_launch_cwds: Default::default(),
+        mcp_launch_settings: Arc::default(),
         codex_self_exe: arg0_paths.codex_self_exe,
         codex_linux_sandbox_exe: arg0_paths.codex_linux_sandbox_exe,
         main_execve_wrapper_exe: None,
@@ -391,9 +396,12 @@ async fn new_config(
         forced_chatgpt_workspace_id: auth_config.forced_chatgpt_workspace_id.clone(),
         forced_login_method: auth_config.forced_login_method,
         web_search_mode: Constrained::allow_any(WebSearchMode::Disabled),
+        web_search_mode_was_explicit: true,
         web_search_config: None,
+        use_search_mcp: None,
         experimental_request_user_input_enabled: true,
         update_plan_enabled: true,
+        image_generation_storage: Default::default(),
         tool_registry: Default::default(),
         response_process_mode: Default::default(),
         code_mode: Default::default(),
@@ -401,6 +409,7 @@ async fn new_config(
         thread_unload_delay: std::time::Duration::from_secs(/*secs*/ 60),
         ghost_snapshot: GhostSnapshotConfig::default(),
         multi_agent_v2: MultiAgentV2Config::default(),
+        spawn_environment_ids: None,
         max_goal_token_budget: None,
         token_budget: None,
         token_budget_startup_config: None,
@@ -410,6 +419,7 @@ async fn new_config(
         runtime_auth_mode: Default::default(),
         features: Default::default(),
         prefer_mxc: false,
+        windows_mxc_opt_out: false,
 
         runtime_feature_defaults: Default::default(),
         suppress_unstable_features_warning: false,
@@ -480,6 +490,7 @@ async fn run_turn(thread: &CodexThread, thread_id: &str, prompt: String) -> anyh
             | EventMsg::PatchApplyUpdated(_)
             | EventMsg::TerminalInteraction(_)
             | EventMsg::ExecCommandBegin(_)
+            | EventMsg::McpToolCallProgress(_)
             | EventMsg::ExecCommandOutputDelta(_)
             | EventMsg::ExecCommandEnd(_) => Some(item_event_to_server_notification(
                 event.msg.clone(),

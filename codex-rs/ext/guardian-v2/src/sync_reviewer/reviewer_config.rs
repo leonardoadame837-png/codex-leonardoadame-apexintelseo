@@ -21,6 +21,7 @@ pub(crate) fn build_reviewer_config(parent_config: &Config) -> anyhow::Result<Co
     // An explicit disabled config prevents model defaults from reactivating it.
     config.token_budget_startup_config = None;
     config.token_budget = Some(TokenBudgetConfig::default());
+    config.disable_history_notes();
     config.notify = None;
     config.developer_instructions = None;
     config.permissions.approval_policy = Constrained::allow_only(AskForApproval::Never);
@@ -45,13 +46,20 @@ pub(crate) fn build_reviewer_config(parent_config: &Config) -> anyhow::Result<Co
         Feature::GuardianV2,
         Feature::TokenBudget,
         Feature::ContextManagement,
+        Feature::AsyncCompaction,
+        Feature::AsyncCompactionRootOnly,
         Feature::CodexHooks,
         Feature::Apps,
         Feature::Plugins,
         Feature::WebSearchRequest,
         Feature::WebSearchCached,
     ] {
-        if feature == Feature::Apps && conversation_history_tools {
+        if (feature == Feature::Apps && conversation_history_tools)
+            || (matches!(
+                feature,
+                Feature::AsyncCompaction | Feature::AsyncCompactionRootOnly
+            ) && parent_config.guardian_model_provider.is_none())
+        {
             continue;
         }
         config.features.disable(feature).map_err(|err| {

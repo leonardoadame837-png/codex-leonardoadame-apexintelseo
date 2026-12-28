@@ -1,10 +1,11 @@
 //! Prepares attributed transcript records and their cached line/JSON rendering.
-//! JSON stays structured through recovery; line mode budgets the rendered entry.
+//! JSON and quoted line records stay structured through recovery.
 //! Each record caches its rendered content and shared-estimator cost. Body or
 //! framing changes refresh both; selection, budgeting, metrics and delivery reuse them.
 //! JSON field order stays stable; recovery only replaces the message body.
 
 use std::fmt;
+use std::fmt::Write;
 use std::io;
 
 use codex_protocol::models::ContentItem;
@@ -30,6 +31,10 @@ pub struct TranscriptRecord {
     text: String,
     #[serde(skip)]
     format: TranscriptFormat,
+    #[serde(skip)]
+    pub(crate) is_audio_transcript: bool,
+    #[serde(skip)]
+    is_hook_output: bool,
     #[serde(skip)]
     prefix: &'static str,
     #[serde(skip)]
@@ -57,13 +62,17 @@ impl TranscriptRecord {
     ) -> Self {
         let author = match kind {
             ConversationTranscriptEntryKind::User => "user",
+            ConversationTranscriptEntryKind::UserAudioTranscript(_) => "audio_transcript",
             ConversationTranscriptEntryKind::Developer => "developer",
             ConversationTranscriptEntryKind::Assistant
             | ConversationTranscriptEntryKind::ProtectedAssistant
             | ConversationTranscriptEntryKind::ToolCall(_)
+            | ConversationTranscriptEntryKind::EnclosingToolCall(_)
             | ConversationTranscriptEntryKind::Reasoning => "assistant",
             ConversationTranscriptEntryKind::SelectedExecOutput
+            | ConversationTranscriptEntryKind::HookOutput
             | ConversationTranscriptEntryKind::ToolOutput(_)
+            | ConversationTranscriptEntryKind::ToolAudioTranscript(_)
             | ConversationTranscriptEntryKind::NodeReplToolOutput(_) => "tool",
         };
         let mut record = Self {
@@ -73,6 +82,12 @@ impl TranscriptRecord {
             retained_source_order,
             text,
             format,
+            is_audio_transcript: matches!(
+                kind,
+                ConversationTranscriptEntryKind::UserAudioTranscript(_)
+                    | ConversationTranscriptEntryKind::ToolAudioTranscript(_)
+            ),
+            is_hook_output: matches!(kind, ConversationTranscriptEntryKind::HookOutput),
             prefix: "",
             suffix,
             rendered: RenderedTranscriptRecord {
@@ -95,6 +110,10 @@ impl TranscriptRecord {
         self.format
     }
 
+    pub(crate) fn is_quoted_line(&self) -> bool {
+        self.is_audio_transcript || self.is_hook_output
+    }
+
     pub(crate) fn rendered(&self) -> &RenderedTranscriptRecord {
         &self.rendered
     }
@@ -107,9 +126,19 @@ impl TranscriptRecord {
         previous
     }
 
+    fn sync_suffix(&self) -> &'static str {
+        if self.suffix.is_empty() { "\n" } else { "\n\n" }
+    }
+
+    pub(crate) fn sync_bytes(&self, prefix: &str) -> usize {
+        self.rendered.text_bytes - self.prefix.len() - self.suffix.len()
+            + prefix.len()
+            + self.sync_suffix().len()
+    }
+
     pub(crate) fn frame_for_sync(&mut self, prefix: &'static str) {
         self.prefix = prefix;
-        self.suffix = if self.suffix.is_empty() { "\n" } else { "\n\n" };
+        self.suffix = self.sync_suffix();
         self.refresh();
     }
 
@@ -149,16 +178,34 @@ impl fmt::Display for TranscriptRecord {
                 } else {
                     write!(
                         formatter,
-                        "[{}] {}: {}",
+                        "[{}] {}: ",
                         self.index,
                         self.label.as_deref().unwrap_or(self.author),
-                        self.text
                     )?;
+                    if self.is_quoted_line() {
+                        write_quoted_line(formatter, &self.text)?;
+                    } else {
+                        formatter.write_str(&self.text)?;
+                    }
                 }
             }
         }
         formatter.write_str(self.suffix)
     }
+}
+
+/// Use the same escaping for delivery and byte accounting so embedded role headers
+/// stay inside the record even when the body is shortened.
+pub(crate) fn write_quoted_line(formatter: &mut impl Write, text: &str) -> fmt::Result {
+    formatter.write_char('"')?;
+    for character in text.chars() {
+        if character.is_control() || matches!(character, '"' | '\\' | '\u{2028}' | '\u{2029}') {
+            write!(formatter, "{}", character.escape_debug())?;
+        } else {
+            formatter.write_char(character)?;
+        }
+    }
+    formatter.write_char('"')
 }
 
 struct FormatWriter<'a, 'b>(&'a mut fmt::Formatter<'b>);

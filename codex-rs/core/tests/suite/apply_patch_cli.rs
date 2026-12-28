@@ -10,17 +10,13 @@ use core_test_support::responses::ev_exec_command_call;
 use core_test_support::test_codex::ApplyPatchModelOutput;
 use pretty_assertions::assert_eq;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use codex_exec_server::CreateDirectoryOptions;
 use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_exec_server::REMOTE_ENVIRONMENT_ID;
-use codex_exec_server::RemoveOptions;
 use codex_features::Feature;
 #[cfg(unix)]
 use codex_protocol::config_types::ApprovalsReviewer;
@@ -46,13 +42,14 @@ use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::user_input::UserInput;
 #[cfg(target_os = "linux")]
-use codex_sandboxing::landlock::CODEX_LINUX_SANDBOX_ARG0;
+use codex_sandboxing::linux::CODEX_LINUX_SANDBOX_ARG0;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
-use core_test_support::PathBufExt;
+use codex_utils_path_uri::RegisteredPath;
 use core_test_support::TestTargetOs;
 use core_test_support::assert_regex_match;
 use core_test_support::is_wine_exec_test_environment;
+use core_test_support::responses;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_exec_command_call_with_args;
@@ -750,6 +747,46 @@ async fn apply_patch_cli_reports_missing_context() -> Result<()> {
         harness.read_file_text("modify.txt").await?,
         "line1\nline2\n"
     );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test_case("cmd.exe /c 'echo patch denied 1>&2 & exit /b 2'"; "native")]
+#[test_case("end { [Console]::Error.WriteLine('patch denied'); exit 2 }"; "named block")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn powershell_hook_denies_patch_before_approval(command: &'static str) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let harness = apply_patch_harness_with(|builder| {
+        builder
+            .with_pre_build_hook(move |home| {
+                let hooks = json!({"hooks": {"PreToolUse": [{
+                    "matcher": "^apply_patch$",
+                    "hooks": [{"type": "command", "command": command}]
+                }]}});
+                fs::write(home.join("hooks.json"), hooks.to_string()).expect("write hook");
+            })
+            .with_config(core_test_support::hooks::trust_discovered_hooks)
+    })
+    .await?;
+    let call_id = "denied-patch";
+    let patch = "*** Begin Patch\n*** Add File: denied.txt\n+blocked\n*** End Patch";
+    mount_apply_patch(&harness, call_id, patch, "done").await;
+    harness
+        .test()
+        .submit_turn_with_policies(
+            "apply the patch",
+            AskForApproval::OnRequest,
+            SandboxPolicy::new_read_only_policy(),
+        )
+        .await?;
+
+    let output = harness.apply_patch_output(call_id).await;
+    assert!(
+        output.contains("Command blocked by PreToolUse hook: patch denied"),
+        "{output}"
+    );
+    assert!(!harness.path_exists("denied.txt").await?);
     Ok(())
 }
 
@@ -1489,6 +1526,46 @@ async fn apply_patch_cli_verification_failure_has_no_side_effects() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn intercepted_patch_requires_a_valid_working_directory() -> Result<()> {
+    skip_if_wine_exec!(Ok(()), "uses a POSIX shell heredoc and cd command");
+    skip_if_no_network!(Ok(()));
+
+    let harness = apply_patch_harness_with(|builder| builder.with_model("gpt-5.5")).await?;
+    harness.write_file("README.md", "keep me\n").await?;
+    harness.create_dir_all("sub").await?;
+    let patch = "apply_patch <<'EOF'
+*** Begin Patch
+*** Delete File: ../README.md
+*** End Patch
+EOF";
+    mount_sse_sequence(
+        harness.server(),
+        vec![
+            sse(vec![
+                ev_exec_command_call("cd", &format!("cd missing && {patch}")),
+                ev_exec_command_call("parent", &format!("cd missing/../sub && {patch}")),
+                ev_exec_command_call_with_args("cwd", &json!({"workdir": "missing", "cmd": patch})),
+                ev_completed("calls"),
+            ]),
+            sse(vec![ev_completed("done")]),
+        ],
+    )
+    .await;
+
+    harness.submit("apply the patch").await?;
+
+    assert_eq!(harness.read_file_text("README.md").await?, "keep me\n");
+    for call_id in ["cd", "parent", "cwd"] {
+        let output = harness.function_call_stdout(call_id).await;
+        assert!(
+            output.contains("Cannot change directory") && output.contains("missing"),
+            "{output}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apply_patch_exec_command_heredoc_with_cd_updates_relative_workdir() -> Result<()> {
     // TODO(anp): Remove after apply_patch shell fixtures use target-native commands.
     skip_if_wine_exec!(Ok(()), "uses a POSIX shell heredoc and cd command");
@@ -1738,6 +1815,11 @@ async fn apply_patch_custom_tool_streaming_emits_updated_changes() -> Result<()>
     })
     .await;
 
+    let selected = test.executor_environment().selection();
+    let cwd = RegisteredPath::new(selected.environment_id.clone(), selected.cwd.clone());
+    for update in &updates {
+        assert_eq!(update.environment_cwd.as_ref(), Some(&cwd));
+    }
     assert_eq!(
         updates
             .iter()
@@ -1750,7 +1832,7 @@ async fn apply_patch_custom_tool_streaming_emits_updated_changes() -> Result<()>
             .first()
             .expect("first update")
             .changes
-            .get(&std::path::PathBuf::from("streamed.txt")),
+            .get("streamed.txt"),
         Some(&codex_protocol::protocol::FileChange::Add {
             content: String::new(),
         })
@@ -1760,7 +1842,7 @@ async fn apply_patch_custom_tool_streaming_emits_updated_changes() -> Result<()>
             .last()
             .expect("last update")
             .changes
-            .get(&std::path::PathBuf::from("streamed.txt")),
+            .get("streamed.txt"),
         Some(&codex_protocol::protocol::FileChange::Add {
             content: "hello\nworld\n".to_string(),
         })
@@ -1803,6 +1885,13 @@ async fn apply_patch_exec_command_heredoc_with_cd_emits_turn_diff() -> Result<()
 
     submit_without_wait(&harness, "apply via shell heredoc with cd").await?;
 
+    let patch_cwd = RegisteredPath::new(
+        test.executor_environment()
+            .selection()
+            .environment_id
+            .clone(),
+        test.workspace_path_uri("sub")?,
+    );
     let mut saw_turn_diff = None;
     let mut saw_patch_begin = false;
     let mut patch_end_success = None;
@@ -1810,10 +1899,12 @@ async fn apply_patch_exec_command_heredoc_with_cd_emits_turn_diff() -> Result<()
         EventMsg::PatchApplyBegin(begin) => {
             saw_patch_begin = true;
             assert_eq!(begin.call_id, call_id);
+            assert_eq!(begin.environment_cwd.as_ref(), Some(&patch_cwd));
             false
         }
         EventMsg::PatchApplyEnd(end) => {
             assert_eq!(end.call_id, call_id);
+            assert_eq!(end.environment_cwd.as_ref(), Some(&patch_cwd));
             patch_end_success = Some(end.success);
             false
         }
@@ -1860,7 +1951,7 @@ async fn apply_patch_turn_diff_paths_stay_repo_relative_when_session_cwd_is_nest
                 )
                 .await?;
                 let repo_root = cwd.parent().expect("nested cwd should have parent");
-                let git_uri = PathUri::from_host_native_path(repo_root.join(".git"))?;
+                let git_uri = PathUri::from_host_native_path(repo_root.join("pending.git"))?;
                 let repo_file_uri = PathUri::from_host_native_path(repo_root.join("repo.txt"))?;
                 fs.write_file(
                     &git_uri,
@@ -1889,6 +1980,16 @@ async fn apply_patch_turn_diff_paths_stay_repo_relative_when_session_cwd_is_nest
         .parent()
         .expect("nested cwd should have parent");
 
+    // The repository appears after the first model request but before the first edit.
+    responses::mount_sse_once(
+        harness.server(),
+        sse(vec![
+            ev_response_created("setup"),
+            ev_exec_command_call("init", "mv ../pending.git ../.git"),
+            ev_completed("setup"),
+        ]),
+    )
+    .await;
     let call_id = "apply-nested-cwd-repo-relative";
     let patch = "*** Begin Patch\n*** Update File: ../repo.txt\n@@\n-before\n+after\n*** End Patch";
     mount_apply_patch(&harness, call_id, patch, "updated repo-relative path").await;
@@ -2209,6 +2310,8 @@ async fn apply_patch_turn_diff_emits_portable_paths_for_remote_cwd() -> Result<(
     skip_if_no_remote_env!(Ok(()));
 
     let harness = apply_patch_harness().await?;
+    // Pin repository discovery inside the fixture even when an ancestor has a .git marker.
+    harness.create_dir_all(".git").await?;
     let test = harness.test();
     let codex = test.codex.clone();
 
@@ -2274,28 +2377,18 @@ async fn apply_patch_turn_diff_tracks_local_and_remote_environment_paths() -> Re
     let mut builder = test_codex();
     let test = builder.build_with_remote_and_local_env(&server).await?;
     let file_name = "shared-turn-diff.txt";
-    let shared_cwd = PathBuf::from(format!(
-        "/tmp/codex-remote-turn-diff-{}",
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
-    ))
-    .abs();
-    let shared_cwd_uri = PathUri::from_host_native_path(&shared_cwd)?;
-    let _ = fs::remove_dir_all(shared_cwd.as_path());
-    test.fs()
-        .remove(
-            &shared_cwd_uri,
-            RemoveOptions {
-                recursive: true,
-                force: true,
-                follow_symlinks: true,
-            },
-            /*sandbox*/ None,
-        )
-        .await?;
-    fs::create_dir_all(shared_cwd.as_path())?;
+    // The executor already owns its cwd and removes it on unwinding. Give the local
+    // side a TempDir owner for the same pathname on its own filesystem.
+    let shared_cwd = test.executor_environment().cwd().clone();
+    let local_cwd = tempfile::Builder::new()
+        .prefix(shared_cwd.file_name().expect("executor cwd needs a name"))
+        .rand_bytes(0)
+        .tempdir_in(shared_cwd.parent().expect("executor cwd needs a parent"))?;
+    let shared_cwd_uri = PathUri::from_abs_path(&shared_cwd);
+    fs::create_dir(local_cwd.path().join(".git"))?;
     test.fs()
         .create_directory(
-            &shared_cwd_uri,
+            &shared_cwd_uri.join(".git")?,
             CreateDirectoryOptions {
                 recursive: true,
                 follow_symlinks: true,
@@ -2377,6 +2470,7 @@ async fn apply_patch_turn_diff_tracks_local_and_remote_environment_paths() -> Re
     let mut last_diff = None;
     wait_for_event(&test.codex, |event| match event {
         EventMsg::TurnDiff(ev) => {
+            assert!(ev.unified_diff.starts_with("diff --git a/local/"));
             last_diff = Some(ev.unified_diff.clone());
             false
         }
@@ -2415,19 +2509,6 @@ index 0000000000000000000000000000000000000000..9c998f7b995a7327177b38a90d138517
 +remote
 "#
     );
-
-    let _ = fs::remove_dir_all(shared_cwd.as_path());
-    test.fs()
-        .remove(
-            &shared_cwd_uri,
-            RemoveOptions {
-                recursive: true,
-                force: true,
-                follow_symlinks: true,
-            },
-            /*sandbox*/ None,
-        )
-        .await?;
 
     Ok(())
 }

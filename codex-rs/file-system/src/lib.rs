@@ -2,9 +2,11 @@ mod environment_accessor;
 mod exec_permission_profile_serde;
 mod find_up;
 mod local_logs;
+mod metadata_batch;
 mod nfs;
 
 use bytes::Bytes;
+use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::config_types::WindowsSandboxProxySettingsMode;
 use codex_protocol::models::ManagedFileSystemPermissions;
@@ -29,6 +31,10 @@ pub use find_up::find_nearest_native_ancestor_with_markers;
 use futures::Stream;
 use futures::stream::BoxStream;
 pub use local_logs::LocalLogsDir;
+pub use metadata_batch::MAX_METADATA_BATCH_BYTES;
+pub use metadata_batch::MAX_METADATA_BATCH_PROBES;
+pub use metadata_batch::metadata_batch_fits;
+pub use metadata_batch::resolve_metadata_batch;
 pub use nfs::is_nfs;
 use serde::Deserialize;
 use serde::Serialize;
@@ -37,6 +43,7 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
@@ -112,7 +119,8 @@ pub struct CopyOptions {
     pub recursive: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FileMetadata {
     pub is_directory: bool,
     pub is_file: bool,
@@ -590,6 +598,10 @@ impl WireFileSystemSandboxContext {
 
 pub type FileSystemResult<T> = io::Result<T>;
 
+/// Looks up the filesystem captured for a selected capability root.
+pub type SelectedRootFileSystemLookup<'a> =
+    &'a (dyn Fn(&SelectedCapabilityRoot) -> Option<Arc<dyn ExecutorFileSystem>> + Sync);
+
 /// Future returned by [`ExecutorFileSystem`] operations.
 pub type ExecutorFileSystemFuture<'a, T> =
     Pin<Box<dyn Future<Output = FileSystemResult<T>> + Send + 'a>>;
@@ -715,6 +727,16 @@ pub trait ExecutorFileSystem: Send + Sync {
         options: GetMetadataOptions,
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileMetadata>;
+
+    /// Return one metadata result or error per input path, in the same order.
+    fn get_metadata_batch<'a>(
+        &'a self,
+        _paths: &'a [PathUri],
+        _options: GetMetadataOptions,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Vec<io::Result<FileMetadata>>> {
+        Box::pin(async { Err(io::ErrorKind::Unsupported.into()) })
+    }
 
     fn read_directory<'a>(
         &'a self,

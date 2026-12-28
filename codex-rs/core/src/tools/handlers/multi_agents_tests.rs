@@ -10,13 +10,14 @@ use crate::config::DEFAULT_AGENT_MAX_DEPTH;
 use crate::config::PermissionProfileSnapshot;
 use crate::environment_selection::EnvironmentAttachment;
 use crate::environment_selection::EnvironmentConfigOrigin;
-use crate::environment_selection::TurnEnvironmentState;
 use crate::function_tool::FunctionCallError;
 use crate::init_state_db;
 use crate::local_agent_graph_store_from_state_db;
+use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use crate::session::tests::make_session_and_context_with_auth_config_home_and_rx;
+use crate::session::tests::make_session_and_context_with_rx;
 use crate::session::tests::update_selected_settings_for_test;
 use crate::session::tests::update_turn_settings_for_test;
 use crate::session::turn_context::TurnContext;
@@ -29,6 +30,8 @@ use crate::tools::handlers::multi_agents_v2::SendMessageHandler as SendMessageHa
 use crate::tools::handlers::multi_agents_v2::SpawnAgentHandler as SpawnAgentHandlerV2;
 use crate::tools::handlers::multi_agents_v2::WaitAgentHandler as WaitAgentHandlerV2;
 use crate::turn_diff_tracker::TurnDiffTracker;
+use codex_code_mode::CodeModeToolResult;
+use codex_core_plugins::CompositePluginProvider;
 use codex_extension_api::empty_extension_registry;
 use codex_features::Feature;
 use codex_history::InitialHistory;
@@ -74,6 +77,7 @@ use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::user_input::UserInput;
 use codex_state::DirectionalThreadSpawnEdgeStatus;
+use codex_user_input::ResolvedUserInput;
 use core_test_support::TempDirExt;
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 use opentelemetry_sdk::metrics::data::AggregatedMetrics;
@@ -98,6 +102,12 @@ fn set_agent_control(
     session.services.agent_control = Arc::new(control);
 }
 
+fn bind_session_to_thread(session: &mut Session, thread: &crate::CodexThread) {
+    session.services.local_agent_runtime = thread.session.services.local_agent_runtime.clone();
+    session.services.agent_control = Arc::clone(&thread.session.services.agent_control);
+    session.thread_id = thread.session.thread_id;
+}
+
 fn invocation(
     session: Arc<crate::session::session::Session>,
     turn: Arc<TurnContext>,
@@ -108,10 +118,9 @@ fn invocation(
     ToolInvocation {
         session,
         step_context,
-        turn,
         cancellation_token: CancellationToken::new(),
         tracker: Arc::new(Mutex::new(TurnDiffTracker::default())),
-        call_id: "call-1".to_string(),
+        call_id: "call-1".into(),
         tool_name: codex_tools::ToolName::plain(tool_name),
         source: crate::tools::context::ToolCallSource::Direct,
         payload,
@@ -276,6 +285,34 @@ async fn spawn_agent_rejects_empty_message() {
     assert_eq!(
         err,
         FunctionCallError::RespondToModel("Empty message can't be sent to an agent".to_string())
+    );
+}
+
+#[tokio::test]
+async fn spawn_agent_rejects_local_attachments_with_multiple_selected_environments() {
+    let (session, mut turn) = make_session_and_context().await;
+    let mut selection = turn
+        .initial_environments
+        .resolve_env(/*target*/ None)
+        .unwrap()
+        .selection
+        .clone();
+    selection.environment_id = "other".to_string();
+    turn.initial_environments.push_failed(selection, "offline");
+    let invocation = invocation(
+        Arc::new(session),
+        Arc::new(turn),
+        "spawn_agent",
+        function_payload(json!({"items": [{"type": "local_audio", "path": "clip.wav"}]})),
+    );
+    let Err(err) = SpawnAgentHandler::default().handle(invocation).await else {
+        panic!("ambiguous attachment should be rejected");
+    };
+    assert_eq!(
+        err,
+        FunctionCallError::RespondToModel(
+            "Local attachments require exactly one selected environment.".to_string()
+        )
     );
 }
 
@@ -542,9 +579,13 @@ async fn spawn_agent_service_tier_uses_root_preference_when_root_model_cannot_su
     assert_eq!(root.thread.config_snapshot().await.service_tier, None);
 
     config.model = Some("gpt-5.5".to_string());
-    apply_spawn_agent_service_tier(root.thread.session.as_ref(), &mut config)
-        .await
-        .expect("root preference should be resolved against the child model");
+    apply_spawn_agent_service_tier(
+        root.thread.session.as_ref(),
+        &mut config,
+        /*requested*/ None,
+    )
+    .await
+    .expect("root preference should be resolved against the child model");
 
     assert_eq!(
         config.service_tier,
@@ -593,10 +634,13 @@ async fn spawn_agent_service_tier_inheritance_uses_root_preference_and_child_mod
                 Arc::new(session),
                 Arc::new(turn),
                 "spawn_agent",
-                function_payload(json!({"message": "inspect this repo"})),
+                function_payload(json!({
+                    "message": "inspect this repo",
+                    "service_tier": "default"
+                })),
             ))
             .await
-            .expect("spawn_agent should inherit a supported parent service tier");
+            .expect("spawn_agent should ignore a tier argument by default");
         let (content, _) = expect_text_output(output);
         let result: SpawnAgentResult =
             serde_json::from_str(&content).expect("spawn_agent result should be json");
@@ -938,6 +982,51 @@ async fn multi_agent_v2_full_history_fork_inherits_root_service_tier() {
         snapshot.service_tier,
         Some(ServiceTier::Fast.request_value().to_string())
     );
+}
+
+#[tokio::test]
+async fn spawn_agent_keeps_the_registered_id_for_an_assigned_name() -> anyhow::Result<()> {
+    let (mut session, mut turn) = make_session_and_context().await;
+    let manager = thread_manager();
+    let config = Arc::make_mut(&mut turn.config);
+    config.features.enable(Feature::MultiAgentV2)?;
+    config.multi_agent_v2.expose_spawn_agent_environment_ids = true;
+    let root = manager
+        .start_thread(StartThreadOptions::new(config.clone()))
+        .await?;
+    bind_session_to_thread(&mut session, &root.thread);
+    turn.multi_agent_version = codex_protocol::protocol::MultiAgentVersion::V2;
+    let pairs = turn
+        .initial_environments
+        .environment_ids(&session.services.model_id_mapping)
+        .await?;
+    let registered = pairs[0].registered().to_string();
+    let mut call = invocation(
+        Arc::new(session),
+        Arc::new(turn),
+        "spawn_agent",
+        function_payload(json!({
+            "message": "inspect this repo",
+            "task_name": "worker",
+            "fork_turns": "none",
+            "environment_ids": [pairs[0].model().to_string()],
+        })),
+    );
+    Arc::make_mut(&mut call.step_context).environment_names =
+        codex_environment_id::EnvironmentNames::Assigned(pairs.into());
+    SpawnAgentHandlerV2::default().handle(call).await?;
+    let child_id = manager
+        .captured_ops()
+        .into_iter()
+        .map(|(id, _)| id)
+        .find(|id| *id != root.thread_id)
+        .expect("spawned worker");
+    let child = manager.get_thread(child_id).await?;
+    assert_eq!(
+        child.thread_settings_snapshot().await.spawn_environment_ids,
+        Some(vec![registered])
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1336,10 +1425,7 @@ async fn multi_agent_v2_send_message_accepts_root_target_from_child() {
         .control(session.session_id())
         .spawn_agent_with_metadata(
             (*turn.config).clone(),
-            vec![UserInput::Text {
-                text: "inspect this repo".to_string(),
-                text_elements: Vec::new(),
-            }],
+            vec![ResolvedUserInput::text("inspect this repo".to_string())],
             SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id: root.thread_id,
                 depth: 1,
@@ -1361,7 +1447,7 @@ async fn multi_agent_v2_send_message_accepts_root_target_from_child() {
         agent_role: None,
     });
 
-    let output = SendMessageHandlerV2
+    SendMessageHandlerV2
         .handle(invocation(
             Arc::new(session),
             Arc::new(turn),
@@ -1373,10 +1459,6 @@ async fn multi_agent_v2_send_message_accepts_root_target_from_child() {
         ))
         .await
         .expect("send_message should accept the root agent path");
-    assert_eq!(
-        expect_text_output(output),
-        ("Message accepted.".to_string(), Some(true))
-    );
 
     assert!(manager.captured_ops().iter().any(|(id, op)| {
         *id == root.thread_id
@@ -1417,10 +1499,7 @@ async fn multi_agent_v2_followup_task_rejects_root_target_from_child() {
         .control(session.session_id())
         .spawn_agent_with_metadata(
             (*turn.config).clone(),
-            vec![UserInput::Text {
-                text: "inspect this repo".to_string(),
-                text_elements: Vec::new(),
-            }],
+            vec![ResolvedUserInput::text("inspect this repo".to_string())],
             SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id: root.thread_id,
                 depth: 1,
@@ -1524,6 +1603,7 @@ async fn multi_agent_v2_list_agents_returns_completed_status() {
             EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id: child_turn.sub_id.clone(),
+                client_turn_id: None,
                 started_at: None,
                 last_agent_message: Some("done".to_string()),
                 error: None,
@@ -1543,7 +1623,14 @@ async fn multi_agent_v2_list_agents_returns_completed_status() {
         ))
         .await
         .expect("list_agents should succeed");
+    let code_mode_result = output.code_mode_result(&function_payload(json!({})));
     let (content, success) = expect_text_output(output);
+    assert_eq!(
+        code_mode_result,
+        CodeModeToolResult::Json(
+            serde_json::from_str(&content).expect("list_agents result should be json")
+        )
+    );
     let result: ListAgentsResult =
         serde_json::from_str(&content).expect("list_agents result should be json");
 
@@ -1584,10 +1671,7 @@ async fn multi_agent_v2_list_agents_filters_by_relative_path_prefix() {
         .control(session.session_id())
         .spawn_agent_with_metadata(
             config.clone(),
-            vec![UserInput::Text {
-                text: "research".to_string(),
-                text_elements: Vec::new(),
-            }],
+            vec![ResolvedUserInput::text("research".to_string())],
             SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id: root.thread_id,
                 depth: 1,
@@ -1605,10 +1689,7 @@ async fn multi_agent_v2_list_agents_filters_by_relative_path_prefix() {
         .control(session.session_id())
         .spawn_agent_with_metadata(
             config,
-            vec![UserInput::Text {
-                text: "build".to_string(),
-                text_elements: Vec::new(),
-            }],
+            vec![ResolvedUserInput::text("build".to_string())],
             SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id: root.thread_id,
                 depth: 2,
@@ -1962,6 +2043,7 @@ async fn multi_agent_v2_followup_task_completion_notifies_parent_on_every_turn()
             EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id: first_turn.sub_id.clone(),
+                client_turn_id: None,
                 started_at: None,
                 last_agent_message: Some("first done".to_string()),
                 error: None,
@@ -2005,6 +2087,7 @@ async fn multi_agent_v2_followup_task_completion_notifies_parent_on_every_turn()
             EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id: second_turn.sub_id.clone(),
+                client_turn_id: None,
                 started_at: None,
                 last_agent_message: Some("second done".to_string()),
                 error: None,
@@ -2169,6 +2252,7 @@ async fn multi_agent_v2_interrupted_turn_does_not_notify_parent() {
             EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: None,
                 turn_id: Some(aborted_turn.sub_id.clone()),
+                client_turn_id: None,
                 started_at: None,
                 reason: TurnAbortReason::Interrupted,
                 error: None,
@@ -2341,14 +2425,7 @@ async fn spawn_agent_reapplies_runtime_sandbox_after_role_config() {
     crate::agent::role::apply_role_to_config(&mut role_config, Some(role_name.as_str()))
         .await
         .expect("non-empty role config should apply");
-    let TurnEnvironmentState::Ready(environment) = turn
-        .initial_environments
-        .environments
-        .first_mut()
-        .expect("parent environment should exist")
-    else {
-        panic!("parent environment should be ready");
-    };
+    let environment = turn.initial_environments.ready_mut(/*index*/ 0);
     let (attachment, _guard, _) = EnvironmentAttachment::new(
         &environment.selection.environment_id,
         environment_manager
@@ -2640,13 +2717,13 @@ async fn send_input_reports_missing_agent() {
 async fn send_input_interrupts_before_prompt() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let invocation = invocation(
         Arc::new(session),
         Arc::new(turn),
@@ -2689,13 +2766,13 @@ async fn send_input_interrupts_before_prompt() {
 async fn send_input_accepts_structured_items() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let invocation = invocation(
         Arc::new(session),
         Arc::new(turn),
@@ -2778,13 +2855,13 @@ async fn resume_agent_reports_missing_agent() {
 async fn resume_agent_noops_for_active_agent() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let status_before = manager.agent_control().get_status(agent_id).await;
     let invocation = invocation(
         Arc::new(session),
@@ -2817,7 +2894,6 @@ async fn resume_agent_noops_for_active_agent() {
 async fn resume_agent_restores_closed_agent_and_accepts_send_input() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .resume_thread_with_history(
@@ -2843,6 +2919,7 @@ async fn resume_agent_restores_closed_agent_and_accepts_send_input() {
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let _ = manager
         .agent_control()
         .shutdown_live_agent(agent_id)
@@ -3048,20 +3125,17 @@ async fn multi_agent_v2_wait_agent_accepts_timeout_only_argument() {
     });
     tokio::task::yield_now().await;
 
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                worker_path,
-                AgentPath::root(),
-                Vec::new(),
-                "hello from worker".to_string(),
-                /*trigger_turn*/ false,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            worker_path,
+            AgentPath::root(),
+            Vec::new(),
+            "hello from worker".to_string(),
+            /*trigger_turn*/ false,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     let output = wait_task
         .await
@@ -3323,18 +3397,20 @@ async fn multi_agent_v2_wait_agent_accepts_explicit_timeout_at_configured_max() 
 }
 
 #[tokio::test]
-async fn wait_agent_returns_not_found_for_missing_agents() {
-    let (mut session, turn) = make_session_and_context().await;
+async fn wait_agent_hides_foreign_targets_from_events() {
+    let (session, turn, events) = make_session_and_context_with_rx().await;
+    let mut session = Arc::into_inner(session).expect("test session");
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
-    let id_a = ThreadId::new();
-    let id_b = ThreadId::new();
+    let start = || manager.start_thread(StartThreadOptions::new(turn.config.as_ref().clone()));
+    let owned = start().await.expect("start owned thread");
+    let foreign = start().await.expect("start foreign thread");
+    bind_session_to_thread(&mut session, &owned.thread);
     let invocation = invocation(
         Arc::new(session),
-        Arc::new(turn),
+        turn,
         "wait_agent",
         function_payload(json!({
-            "targets": [id_a.to_string(), id_b.to_string()],
+            "targets": [owned.thread_id, foreign.thread_id],
             "timeout_ms": 10_000
         })),
     );
@@ -3348,27 +3424,42 @@ async fn wait_agent_returns_not_found_for_missing_agents() {
     assert_eq!(
         result,
         wait::WaitAgentResult {
-            status: HashMap::from([
-                (id_a.to_string(), AgentStatus::NotFound),
-                (id_b.to_string(), AgentStatus::NotFound),
-            ]),
+            status: HashMap::from([(foreign.thread_id.to_string(), AgentStatus::NotFound)]),
             timed_out: false
         }
     );
     assert_eq!(success, None);
+    let mut items =
+        std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| match event.msg {
+            EventMsg::ItemStarted(event) => Some(event.item),
+            EventMsg::ItemCompleted(event) => Some(event.item),
+            _ => None,
+        });
+    let (Some(TurnItem::CollabAgentToolCall(start)), Some(TurnItem::CollabAgentToolCall(end))) =
+        (items.next(), items.next())
+    else {
+        panic!("expected wait start and completion");
+    };
+    assert_eq!(start.receiver_thread_ids, vec![owned.thread_id]);
+    let owned_id = owned.thread_id;
+    assert!(matches!(start.receiver_agents.as_slice(), [agent] if agent.thread_id == owned_id));
+    assert_eq!(end.status, CollabAgentToolCallStatus::Failed);
+    assert!(end.receiver_thread_ids.is_empty());
+    assert!(end.receiver_agents.is_empty());
+    assert!(end.agents_states.is_empty());
 }
 
 #[tokio::test]
 async fn wait_agent_times_out_when_status_is_not_final() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let invocation = invocation(
         Arc::new(session),
         Arc::new(turn),
@@ -3405,13 +3496,13 @@ async fn wait_agent_times_out_when_status_is_not_final() {
 async fn wait_agent_clamps_short_timeouts_to_minimum() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let invocation = invocation(
         Arc::new(session),
         Arc::new(turn),
@@ -3443,13 +3534,13 @@ async fn wait_agent_clamps_short_timeouts_to_minimum() {
 async fn wait_agent_returns_final_status_without_timeout() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let mut status_rx = thread.thread.subscribe_status();
 
     let _ = thread
@@ -3549,20 +3640,17 @@ async fn multi_agent_v2_wait_agent_returns_summary_for_mailbox_activity() {
     });
     tokio::task::yield_now().await;
 
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                worker_path,
-                AgentPath::root(),
-                Vec::new(),
-                "completed".to_string(),
-                /*trigger_turn*/ false,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            worker_path,
+            AgentPath::root(),
+            Vec::new(),
+            "completed".to_string(),
+            /*trigger_turn*/ false,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     let wait_output = wait_task
         .await
@@ -3626,20 +3714,17 @@ async fn multi_agent_v2_wait_agent_returns_for_already_queued_mail() {
         .agent_path
         .expect("worker path");
 
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                worker_path,
-                AgentPath::root(),
-                Vec::new(),
-                "already queued".to_string(),
-                /*trigger_turn*/ false,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            worker_path,
+            AgentPath::root(),
+            Vec::new(),
+            "already queued".to_string(),
+            /*trigger_turn*/ false,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     let output = timeout(
         Duration::from_millis(500),
@@ -3729,20 +3814,17 @@ async fn multi_agent_v2_wait_agent_wakes_on_any_mailbox_notification() {
     });
     tokio::task::yield_now().await;
 
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                worker_b_path,
-                AgentPath::root(),
-                Vec::new(),
-                "from worker b".to_string(),
-                /*trigger_turn*/ false,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            worker_b_path,
+            AgentPath::root(),
+            Vec::new(),
+            "from worker b".to_string(),
+            /*trigger_turn*/ false,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     let output = wait_task
         .await
@@ -3821,20 +3903,17 @@ async fn multi_agent_v2_wait_agent_does_not_return_completed_content() {
     });
     tokio::task::yield_now().await;
 
-    session
-        .input_queue
-        .enqueue_mailbox_communication(
-            InterAgentCommunication::new(
-                worker_path,
-                AgentPath::root(),
-                Vec::new(),
-                "sensitive child output".to_string(),
-                /*trigger_turn*/ false,
-            )
-            .into(),
-            Default::default(),
+    session.input_queue.enqueue_mailbox_communication(
+        InterAgentCommunication::new(
+            worker_path,
+            AgentPath::root(),
+            Vec::new(),
+            "sensitive child output".to_string(),
+            /*trigger_turn*/ false,
         )
-        .await;
+        .into(),
+        Default::default(),
+    );
 
     let output = wait_task
         .await
@@ -3856,23 +3935,29 @@ async fn multi_agent_v2_wait_agent_does_not_return_completed_content() {
 
 #[tokio::test]
 async fn multi_agent_v2_interrupt_agent_accepts_task_name_target() {
-    let (mut session, mut turn) = make_session_and_context().await;
+    let (_, turn) = make_session_and_context().await;
+    let mut config = (*turn.config).clone();
+    config.features.enable(Feature::MultiAgentV2).unwrap();
+    config.apps_mcp_product_sku = Some("codex".into());
     let manager = thread_manager();
     let root = manager
-        .start_thread(StartThreadOptions::new((*turn.config).clone()))
+        .start_thread(StartThreadOptions::new(config))
         .await
         .expect("root thread should start");
-    set_agent_control(&mut session, manager.agent_control());
-    session.thread_id = root.thread_id;
-    let mut config = (*turn.config).clone();
-    config
-        .features
-        .enable(Feature::MultiAgentV2)
-        .expect("test config should allow feature update");
-    set_turn_config(&mut turn, config);
-
-    let session = Arc::new(session);
-    let turn = Arc::new(turn);
+    let session = root.thread.session.clone();
+    let metrics = MetricsClient::new(
+        MetricsConfig::in_memory("test", "core", "1", Default::default()).with_runtime_reader(),
+    )
+    .unwrap();
+    let attach_metrics = |mut turn: Arc<TurnContext>| {
+        let context = Arc::get_mut(&mut turn).unwrap();
+        context.session_telemetry = context
+            .session_telemetry
+            .clone()
+            .with_metrics(metrics.clone());
+        turn
+    };
+    let turn = attach_metrics(session.new_default_turn().await);
     SpawnAgentHandlerV2::default()
         .handle(invocation(
             session.clone(),
@@ -3897,10 +3982,11 @@ async fn multi_agent_v2_interrupt_agent_accepts_task_name_target() {
         .await
         .expect("worker thread should be resident");
     let worker_session = worker_thread.session.clone();
+    let worker_turn = attach_metrics(worker_session.new_default_turn().await);
     SpawnAgentHandlerV2::default()
         .handle(invocation(
             worker_session.clone(),
-            worker_session.new_default_turn().await,
+            worker_turn.clone(),
             "spawn_agent",
             function_payload(json!({
                 "message": "inspect a child task",
@@ -3958,6 +4044,82 @@ async fn multi_agent_v2_interrupt_agent_accepts_task_name_target() {
     assert!(
         !ops.iter()
             .any(|(thread_id, op)| *thread_id == child_id && matches!(op, Op::InterruptAgent))
+    );
+
+    InterruptAgentHandler
+        .handle(invocation(
+            worker_session,
+            worker_turn,
+            "interrupt_agent",
+            function_payload(json!({"target": child_id.to_string()})),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        InterruptAgentHandler
+            .handle(invocation(
+                session.clone(),
+                turn.clone(),
+                "interrupt_agent",
+                function_payload(json!({"target": "/root"}))
+            ))
+            .await
+            .is_err()
+    );
+    CloseAgentHandler
+        .handle(invocation(
+            session,
+            turn,
+            "close_agent",
+            function_payload(json!({"target": child_id.to_string()})),
+        ))
+        .await
+        .unwrap();
+
+    let snapshot = metrics.snapshot().unwrap();
+    let observations = snapshot
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics);
+    let mut counts = BTreeMap::new();
+    for metric in observations.filter(|m| {
+        matches!(
+            m.name(),
+            codex_otel::MULTI_AGENT_SPAWNED_METRIC | codex_otel::MULTI_AGENT_STOP_ACCEPTED_METRIC
+        )
+    }) {
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+            panic!("subagent lifecycle metric should be a counter");
+        };
+        for point in sum.data_points() {
+            let label = |key| {
+                point
+                    .attributes()
+                    .find(|a| a.key.as_str() == key)
+                    .map(|a| a.value.as_str().into_owned())
+                    .unwrap_or_default()
+            };
+            assert_eq!(label("product_sku"), "codex");
+            *counts
+                .entry((metric.name().to_string(), label("caller"), label("action")))
+                .or_insert(0) += point.value();
+        }
+    }
+    let stop = codex_otel::MULTI_AGENT_STOP_ACCEPTED_METRIC;
+    assert_eq!(
+        counts,
+        BTreeMap::from([
+            (
+                (
+                    codex_otel::MULTI_AGENT_SPAWNED_METRIC.into(),
+                    String::new(),
+                    String::new()
+                ),
+                2
+            ),
+            ((stop.into(), "root".into(), "interrupt".into()), 1),
+            ((stop.into(), "root".into(), "close".into()), 1),
+            ((stop.into(), "subagent".into(), "interrupt".into()), 1),
+        ])
     );
 }
 
@@ -4154,10 +4316,7 @@ async fn multi_agent_v2_interrupt_agent_rejects_self_target_by_id() {
         .control(session.session_id())
         .spawn_agent_with_metadata(
             (*turn.config).clone(),
-            vec![UserInput::Text {
-                text: "inspect this repo".to_string(),
-                text_elements: Vec::new(),
-            }],
+            vec![ResolvedUserInput::text("inspect this repo".to_string())],
             SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id: root.thread_id,
                 depth: 1,
@@ -4222,10 +4381,7 @@ async fn multi_agent_v2_interrupt_agent_rejects_self_target_by_task_name() {
         .control(session.session_id())
         .spawn_agent_with_metadata(
             (*turn.config).clone(),
-            vec![UserInput::Text {
-                text: "inspect this repo".to_string(),
-                text_elements: Vec::new(),
-            }],
+            vec![ResolvedUserInput::text("inspect this repo".to_string())],
             SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                 parent_thread_id: root.thread_id,
                 depth: 1,
@@ -4270,13 +4426,13 @@ async fn multi_agent_v2_interrupt_agent_rejects_self_target_by_task_name() {
 async fn close_agent_submits_shutdown_and_returns_previous_status() {
     let (mut session, turn) = make_session_and_context().await;
     let manager = thread_manager();
-    set_agent_control(&mut session, manager.agent_control());
     let config = turn.config.as_ref().clone();
     let thread = manager
         .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start thread");
     let agent_id = thread.thread_id;
+    bind_session_to_thread(&mut session, &thread.thread);
     let status_before = manager.agent_control().get_status(agent_id).await;
 
     let invocation = invocation(
@@ -4336,6 +4492,7 @@ async fn tool_handlers_cascade_close_and_resume_and_keep_explicitly_closed_subtr
             Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
         ),
         crate::CodexAppsToolsCache::default(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
         SessionSource::Exec,
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
         empty_extension_registry(),
@@ -4357,7 +4514,7 @@ async fn tool_handlers_cascade_close_and_resume_and_keep_explicitly_closed_subtr
     let parent_turn = parent_session.new_default_turn().await;
     let mut owner_config = parent_turn
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .expect("parent should have an environment")
         .config()
         .clone();
@@ -4506,11 +4663,6 @@ async fn tool_handlers_cascade_close_and_resume_and_keep_explicitly_closed_subtr
         AgentStatus::NotFound
     );
 
-    let operator = manager
-        .start_thread(StartThreadOptions::new(config.clone()))
-        .await
-        .expect("operator thread should start");
-    let operator_session = operator.thread.session.clone();
     let _ = manager
         .agent_control()
         .shutdown_live_agent(parent_thread_id)
@@ -4523,8 +4675,8 @@ async fn tool_handlers_cascade_close_and_resume_and_keep_explicitly_closed_subtr
 
     let parent_resume_output = ResumeAgentHandler
         .handle(invocation(
-            operator_session,
-            operator.thread.session.new_default_turn().await,
+            parent_session.clone(),
+            parent_session.new_default_turn().await,
             "resume_agent",
             function_payload(json!({"id": parent_thread_id.to_string()})),
         ))
@@ -4612,7 +4764,7 @@ async fn build_agent_spawn_config_uses_captured_step_settings_and_turn_context_v
                 .is_ok()
     })
     .unwrap_or(base_profile);
-    turn.initial_environments.environments.clear();
+    turn.initial_environments = Default::default();
     Arc::make_mut(&mut turn.config)
         .permissions
         .set_permission_profile(permission_profile)
@@ -4734,14 +4886,7 @@ async fn build_agent_resume_config_clears_base_instructions() {
         } else {
             PermissionProfile::read_only()
         };
-    let TurnEnvironmentState::Ready(environment) = turn
-        .initial_environments
-        .environments
-        .first_mut()
-        .expect("parent environment should exist")
-    else {
-        panic!("parent environment should be ready");
-    };
+    let environment = turn.initial_environments.ready_mut(/*index*/ 0);
     environment.config_mut().permission_profile =
         PermissionProfileSnapshot::legacy(environment_permission_profile);
 

@@ -16,6 +16,7 @@ use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthHeaders;
 use codex_login::AuthManager;
+use codex_login::AuthOwner;
 use codex_login::CodexAuth;
 use codex_login::auth::AgentIdentityAuth;
 use codex_login::auth::AgentIdentityAuthError;
@@ -82,6 +83,8 @@ pub struct ResolvedProviderAuth {
     pub auth: SharedAuthProvider,
     pub agent_identity_telemetry: Option<AgentIdentityTelemetry>,
     pub runtime: Option<RuntimeAuth>,
+    /// Supplied by the same lookup as the request headers.
+    pub(crate) oauth: Arc<[codex_login::OAuthSessionBinding]>,
 }
 
 impl ResolvedProviderAuth {
@@ -91,16 +94,29 @@ impl ResolvedProviderAuth {
             auth,
             agent_identity_telemetry: None,
             runtime: None,
+            oauth: Arc::default(),
         }
     }
 
-    pub(crate) fn for_runtime(selected: RuntimeAuth, mode: RuntimeAuthMode) -> Self {
+    /// Prepare credentials for a selected runtime before composing provider auth.
+    pub fn for_runtime(selected: RuntimeAuth, mode: RuntimeAuthMode) -> Self {
         Self {
             credential: Some(selected.auth().clone()),
             auth: selected.clone().into_auth_provider(mode),
             agent_identity_telemetry: None,
             runtime: Some(selected),
+            oauth: Arc::default(),
         }
+    }
+
+    /// Keep the selected runtime and any secondary session pinned to these credentials.
+    pub fn auth_owner(&self, primary: Option<AuthOwner>) -> Option<AuthOwner> {
+        let owner = self
+            .runtime
+            .as_ref()
+            .map(|selected| selected.auth_owner().clone())
+            .or(primary)?;
+        Some(owner.with_oauth(Arc::clone(&self.oauth)))
     }
 
     /// Preserve the caller's transport configuration and bind it to the selected login.
@@ -147,6 +163,7 @@ impl ResolvedProviderAuth {
             auth: Arc::new(AgentIdentityAuthProvider { auth }),
             agent_identity_telemetry: Some(agent_identity_telemetry),
             runtime: None,
+            oauth: Arc::default(),
         }
     }
 }
@@ -209,10 +226,19 @@ struct AuthManagerAuthProvider {
     // Startup auth is only the account-scoped identity anchor. Request
     // headers always come from the current AuthManager snapshot below.
     expected_auth: CodexAuth,
+    expected_api_owner: Option<AuthOwner>,
 }
 
 impl AuthManagerAuthProvider {
     fn is_expected_auth(&self, auth: &CodexAuth) -> bool {
+        if self.expected_auth.is_api_key_auth() {
+            // API WIF has no ChatGPT account ID. Its owner survives token renewal
+            // only within the same service account, organization, and project.
+            return auth.is_api_key_auth()
+                && self.expected_api_owner.as_ref().is_some_and(|owner| {
+                    self.auth_manager.auth_owner_for(auth).as_ref() == Some(owner)
+                });
+        }
         auth.uses_codex_backend()
             && auth.get_account_id() == self.expected_auth.get_account_id()
             && auth.get_chatgpt_user_id() == self.expected_auth.get_chatgpt_user_id()
@@ -550,9 +576,15 @@ pub fn auth_provider_from_auth_manager(
     auth_manager: Arc<AuthManager>,
     expected_auth: &CodexAuth,
 ) -> SharedAuthProvider {
+    let expected_api_owner = if expected_auth.is_api_key_auth() {
+        auth_manager.auth_owner_for(expected_auth)
+    } else {
+        None
+    };
     Arc::new(AuthManagerAuthProvider {
         auth_manager,
         expected_auth: expected_auth.clone(),
+        expected_api_owner,
     })
 }
 

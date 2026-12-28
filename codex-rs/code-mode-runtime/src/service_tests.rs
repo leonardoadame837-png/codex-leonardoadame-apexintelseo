@@ -1,4 +1,5 @@
 use codex_code_mode_protocol::NoopCodeModeSessionDelegate;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use crate::FunctionCallOutputContentItem;
 use crate::ToolDefinition;
 use codex_code_mode_protocol::CodeModeSession;
 use codex_code_mode_protocol::CodeModeSessionCellExecutionLimits;
+use codex_code_mode_protocol::CodeModeToolResult;
 use codex_code_mode_protocol::NotificationFuture;
 use codex_code_mode_protocol::ToolInvocationFuture;
 use codex_protocol::ToolName;
@@ -500,7 +502,7 @@ impl CodeModeSessionDelegate for ReleasableToolDelegate {
         self.tool_started.notify_one();
         Box::pin(async move {
             tokio::select! {
-                _ = self.tool_release.notified() => Ok(JsonValue::Null),
+                _ = self.tool_release.notified() => Ok(CodeModeToolResult::from(JsonValue::Null)),
                 _ = cancellation_token.cancelled() => Err("cancelled".to_string()),
             }
         })
@@ -524,6 +526,7 @@ impl CodeModeSessionDelegate for ReleasableToolDelegate {
 fn execute_request(source: &str) -> ExecuteRequest {
     ExecuteRequest {
         tool_call_id: "call_1".to_string(),
+        namespace_instructions: HashMap::new(),
         enabled_tools: Vec::new(),
         source: source.to_string(),
         yield_time_ms: Some(1),
@@ -542,6 +545,7 @@ fn echo_tool() -> ToolDefinition {
         description: String::new(),
         kind: CodeModeToolKind::Function,
         input_schema: None,
+        signature: None,
         input_schema_max_bytes: None,
         output_schema: None,
     }

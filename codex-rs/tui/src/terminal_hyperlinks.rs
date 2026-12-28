@@ -3,6 +3,7 @@
 //! Layout code measures and wraps ordinary ratatui lines. Hyperlink annotations are applied only
 //! when text reaches a terminal buffer or scrollback writer so OSC 8 bytes never affect geometry.
 
+pub(crate) mod bidi;
 mod paragraph;
 mod source;
 
@@ -16,7 +17,10 @@ pub(crate) use source::LogicalLineSource;
 use std::num::NonZeroU16;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathUri;
 use ratatui::buffer::Buffer;
 use ratatui::buffer::CellDiffOption;
 use ratatui::buffer::CellWidth;
@@ -43,13 +47,64 @@ use crate::wrapping::RtOptions;
 // Destinations are repeated in every linked buffer cell. Leave oversized URLs as plain text.
 const MAX_HYPERLINK_DESTINATION_BYTES: usize = 8 * 1024;
 
+/// A Cloud reply can receive its computer after a link has scrolled into history.
+/// Every copy of the link reads the same binding, which cannot be redirected.
+pub(crate) type FileEnvironment =
+    Arc<std::sync::OnceLock<codex_protocol::items::MessageFileEnvironment>>;
+
+/// A link's spans and wrapped fragments share an occurrence. Bare URLs also
+/// need a source byte during streaming, but keep their original Tab behavior.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LinkSource {
+    pub(crate) id: Arc<()>,
+    pub(crate) origin: LinkOrigin,
+    pub(crate) file_environment: Option<FileEnvironment>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum LinkOrigin {
+    #[default]
+    Plain,
+    Markdown(usize),
+    Bare(usize),
+}
+
+impl LinkSource {
+    pub(crate) fn markdown(offset: usize) -> Self {
+        Self {
+            origin: LinkOrigin::Markdown(offset),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn markdown_offset(&self) -> Option<usize> {
+        match self.origin {
+            LinkOrigin::Markdown(offset) => Some(offset),
+            LinkOrigin::Bare(_) | LinkOrigin::Plain => None,
+        }
+    }
+}
+
+/// Bind links in both incremental and completed output to their originating computer.
+pub(crate) fn bind_file_environment(
+    lines: &mut [HyperlinkLine],
+    environment: &Option<FileEnvironment>,
+) {
+    if let Some(environment) = environment {
+        for link in lines.iter_mut().flat_map(|line| &mut line.hyperlinks) {
+            if link.is_document() {
+                link.source.file_environment = Some(Arc::clone(environment));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Eq)]
 pub(crate) struct TerminalHyperlink {
     pub(crate) columns: Range<usize>,
     pub(crate) destination: String,
     destination_kind: DestinationKind,
-    /// Byte offset of an explicit Markdown link, preserved through wrapping.
-    pub(crate) markdown_source: Option<usize>,
+    pub(crate) source: LinkSource,
 }
 
 // Rendering equality excludes source provenance, which can differ between streaming and full renders.
@@ -74,6 +129,8 @@ impl std::fmt::Debug for TerminalHyperlink {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DestinationKind {
+    Agent(codex_protocol::ThreadId),
+    DotExchange,
     Web,
     /// A generated visualization, validated workspace artifact, or locally viewed image.
     TrustedFile,
@@ -83,6 +140,7 @@ enum DestinationKind {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ReaderLink {
+    Agent(codex_protocol::ThreadId),
     External(String),
     Document(FileLink),
 }
@@ -90,8 +148,22 @@ pub(crate) enum ReaderLink {
 impl ReaderLink {
     pub(crate) fn into_destination(self) -> String {
         match self {
+            Self::Agent(id) => format!("codex-agent:{id}"),
             Self::External(url) => url,
-            Self::Document(link) => link.path,
+            Self::Document(mut link) => {
+                if let Some(location) = link.location {
+                    for (separator, point) in [(':', Some(location.start)), ('-', location.end)] {
+                        let Some(point) = point else { break };
+                        link.path.push(separator);
+                        link.path.push_str(&point.line.to_string());
+                        if let Some(column) = point.column {
+                            link.path.push(':');
+                            link.path.push_str(&column.to_string());
+                        }
+                    }
+                }
+                link.path
+            }
         }
     }
 }
@@ -99,10 +171,38 @@ impl ReaderLink {
 /// An existing, inert source file proven to remain inside its session workspace.
 pub(crate) struct TrustedWorkspaceFile(Url);
 
-const SAFE_WORKSPACE_EXTENSIONS: &[&str] = &[
+pub(crate) const SAFE_WORKSPACE_EXTENSIONS: &[&str] = &[
     "rs", "go", "c", "cc", "cpp", "h", "hpp", "java", "kt", "swift", "toml", "json", "yaml", "yml",
     "md", "txt", "css",
 ];
+
+/// Replaying history is not permission to connect to a network share.
+/// Even a file owned by the local app server can name a remote UNC host.
+pub(crate) fn preview_uri(uri: PathUri) -> Option<PathUri> {
+    uri.check_file_link_target().ok()?;
+    (!uri.to_url().has_host()).then_some(uri)
+}
+
+/// The reader infers UNC from two leading separators, even /\ on POSIX.
+pub(crate) fn reader_path(uri: &PathUri) -> Option<String> {
+    let native = LegacyAppPathString::from_inferred_path_uri_exact(uri)?;
+    (native.infer_absolute_path_convention() == uri.infer_path_convention())
+        .then(|| native.into_string())
+}
+
+/// A terminal-local file URL can represent POSIX `/C:/` even though a
+/// cross-platform file reference would read it as a Windows drive.
+pub(crate) fn file_url(path: &Path) -> Option<Url> {
+    if cfg!(unix) {
+        let url = Url::from_file_path(path).ok()?;
+        // A browser interprets a literal `C|` as `C:`. Check the URL as it will be opened.
+        let url = Url::parse(&url.as_str().replace('|', "%7C")).ok()?;
+        return (!url.path().contains("%00")
+            && url.to_file_path().ok()?.as_os_str() == path.as_os_str())
+        .then_some(url);
+    }
+    PathUri::for_file_link(path).map(|uri| uri.to_url())
+}
 
 impl TrustedWorkspaceFile {
     pub(crate) fn validate(workspace: &Path, candidate: &str) -> Option<Self> {
@@ -139,12 +239,18 @@ impl TrustedWorkspaceFile {
 }
 
 impl TerminalHyperlink {
+    pub(crate) fn same_occurrence(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source.id, &other.source.id)
+            && self.destination_kind == other.destination_kind
+            && self.destination == other.destination
+    }
+
     pub(crate) fn web(columns: Range<usize>, destination: String) -> Self {
         Self {
             columns,
             destination,
             destination_kind: DestinationKind::Web,
-            markdown_source: None,
+            source: LinkSource::default(),
         }
     }
 
@@ -159,10 +265,11 @@ impl TerminalHyperlink {
     /// A viewed image can live outside the workspace. Only link a local regular file whose
     /// resolved extension opens as an image (a symlink named screenshot.png may target a script).
     pub(crate) fn viewed_image(columns: Range<usize>, path: &Path) -> Option<Self> {
-        let url = Url::from_file_path(path).ok()?;
-        if url.host().is_some() || image::ImageFormat::from_path(path).is_err() {
-            return None;
-        }
+        let local_image_url = |path: &Path| {
+            image::ImageFormat::from_path(path).ok()?;
+            file_url(path).filter(|url| !url.has_host())
+        };
+        local_image_url(path)?;
         // A Windows junction can lead to a UNC share. Check parents before following any of them.
         #[cfg(windows)]
         for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
@@ -175,18 +282,15 @@ impl TerminalHyperlink {
             }
         }
         let target = path.canonicalize().ok()?;
-        let url = Url::from_file_path(&target).ok()?;
-        if url.host().is_some()
-            || image::ImageFormat::from_path(&target).is_err()
-            || !target.is_file()
-        {
+        let url = local_image_url(&target)?;
+        if !target.is_file() {
             return None;
         }
         Some(Self {
             columns,
             destination: url.into(),
             destination_kind: DestinationKind::TrustedFile,
-            markdown_source: None,
+            source: LinkSource::default(),
         })
     }
 
@@ -198,7 +302,23 @@ impl TerminalHyperlink {
             columns,
             destination: file.0.to_string(),
             destination_kind: DestinationKind::TrustedFile,
-            markdown_source: None,
+            source: LinkSource::default(),
+        }
+    }
+
+    pub(crate) fn agent(columns: Range<usize>, id: codex_protocol::ThreadId) -> Self {
+        Self {
+            columns,
+            destination: id.to_string(),
+            destination_kind: DestinationKind::Agent(id),
+            source: LinkSource::default(),
+        }
+    }
+
+    pub(crate) fn agent_id(&self) -> Option<codex_protocol::ThreadId> {
+        match self.destination_kind {
+            DestinationKind::Agent(id) => Some(id),
+            _ => None,
         }
     }
 
@@ -207,7 +327,10 @@ impl TerminalHyperlink {
             columns,
             destination: link.path,
             destination_kind: DestinationKind::Document(link.location),
-            markdown_source: None,
+            source: LinkSource {
+                file_environment: link.environment,
+                ..LinkSource::default()
+            },
         }
     }
 
@@ -220,6 +343,7 @@ impl TerminalHyperlink {
             Some(ReaderLink::Document(FileLink {
                 path: self.destination.clone(),
                 location,
+                environment: self.source.file_environment.clone(),
             }))
         } else {
             self.terminal_destination().map(ReaderLink::External)
@@ -229,24 +353,44 @@ impl TerminalHyperlink {
     pub(crate) fn with_columns(&self, columns: Range<usize>) -> Self {
         Self {
             columns,
-            destination: self.destination.clone(),
-            destination_kind: self.destination_kind,
-            markdown_source: self.markdown_source,
+            ..self.clone()
         }
     }
 
     pub(crate) fn sidebar_destination(&self) -> Option<ReaderLink> {
         match self.destination_kind {
-            DestinationKind::TrustedFile => None,
+            DestinationKind::Document(_) if self.destination.ends_with('/') => None,
+            DestinationKind::TrustedFile | DestinationKind::Agent(_) => None,
+            DestinationKind::DotExchange => None,
             DestinationKind::Document(_) | DestinationKind::Web => {
                 self.reader_destination(/*documents*/ true)
             }
         }
     }
 
+    pub(crate) fn interaction_destination(&self) -> Option<String> {
+        if self.destination_kind == DestinationKind::DotExchange {
+            return Some(self.destination.clone());
+        }
+        if crate::thread_links::thread_id(&self.destination).is_some() {
+            return Some(self.destination.clone());
+        }
+        self.terminal_destination()
+    }
+
+    pub(crate) fn dot_exchange(columns: Range<usize>, message: &str) -> Self {
+        Self {
+            columns,
+            destination: format!("codex-dot-replies:{message}"),
+            destination_kind: DestinationKind::DotExchange,
+            source: LinkSource::default(),
+        }
+    }
+
     pub(crate) fn terminal_destination(&self) -> Option<String> {
         match self.destination_kind {
-            DestinationKind::Document(_) => None,
+            DestinationKind::Document(_) | DestinationKind::Agent(_) => None,
+            DestinationKind::DotExchange => None,
             DestinationKind::Web => web_destination(&self.destination),
             DestinationKind::TrustedFile => trusted_file_destination(&self.destination),
         }
@@ -289,13 +433,21 @@ pub(crate) fn lines_with_sources_eq(left: &[HyperlinkLine], right: &[HyperlinkLi
                     .hyperlinks
                     .iter()
                     .zip(&right.hyperlinks)
-                    .all(|(left, right)| left.markdown_source == right.markdown_source)
+                    .all(|(left, right)| left.source == right.source)
         })
 }
 
 pub(crate) fn source_span_width(span: &Span<'_>) -> usize {
-    span.content
-        .graphemes(/*is_extended*/ true)
+    source_text_width(&span.content)
+}
+
+/// Link columns count painted graphemes, even when adjacent letters (lam-alef)
+/// measure as a single ligature in the whole string.
+pub(crate) fn source_text_width(text: &str) -> usize {
+    if text.is_ascii() {
+        return display_width(text);
+    }
+    text.graphemes(/*is_extended*/ true)
         .map(display_width)
         .sum()
 }
@@ -319,7 +471,7 @@ impl HyperlinkLine {
     }
 
     pub(crate) fn push_span(&mut self, span: Span<'static>, destination: Option<&str>) {
-        if let Some(destination) = destination.and_then(web_destination) {
+        if let Some(destination) = destination.and_then(markdown_destination) {
             self.push_linked_span(span, self.source_width(), destination);
         } else {
             self.source = None;
@@ -529,6 +681,33 @@ pub(crate) fn annotate_web_urls_in_line(line: Line<'static>) -> HyperlinkLine {
     out
 }
 
+/// Hard newlines defeat terminal URL detection. Discover destinations on the source
+/// before projecting them onto wrapped rows, preserving any explicit link targets.
+pub(crate) fn with_detected_web_links(
+    line: &HyperlinkLine,
+    truncated: bool,
+) -> std::borrow::Cow<'_, HyperlinkLine> {
+    use std::borrow::Cow;
+
+    let mut text = line_text(&line.line);
+    if truncated {
+        // The final whitespace-delimited token may be only a prefix of a URL.
+        text.truncate(text.rfind(char::is_whitespace).unwrap_or_default());
+    }
+    let mut source = Cow::Borrowed(line);
+    for link in web_links_in_text(&text) {
+        if !line.hyperlinks.iter().any(|existing| {
+            existing.columns.start < link.columns.end && link.columns.start < existing.columns.end
+        }) {
+            source.to_mut().hyperlinks.push(link);
+        }
+    }
+    if let Cow::Owned(annotated) = &mut source {
+        annotated.hyperlinks.sort_by_key(|link| link.columns.start);
+    }
+    source
+}
+
 /// Project annotations from the exact source slices used by the existing wrapping algorithm.
 pub(crate) fn remap_source_wrapped_line(
     source: &HyperlinkLine,
@@ -555,18 +734,21 @@ pub(crate) fn remap_source_wrapped_line(
         .map(|wrapped| {
             let line = line_to_static(&wrapped.line);
             let displayed = line_text(&line);
-            let prefix_columns = display_width(&displayed[..wrapped.prefix_bytes]);
+            let prefix_columns = source_text_width(&displayed[..wrapped.prefix_bytes]);
             // Some wrapping paths retain a one-past-the-end cursor sentinel. Span slicing already
             // clips that sentinel to the visible line; keep hyperlink and source projection on the
             // same bounded range instead of indexing past the flattened text.
             let range = wrapped.range.start.min(text.len())..wrapped.range.end.min(text.len());
-            source_column += display_width(&text[source_byte..range.start]);
-            let start = source_column;
-            let end = start + display_width(&text[range.clone()]);
-            source_byte = range.end;
-            source_column = end;
-            let hyperlinks =
-                project_hyperlink_columns(&source.hyperlinks, start..end, prefix_columns);
+            let hyperlinks = if source.hyperlinks.is_empty() {
+                Vec::new()
+            } else {
+                source_column += source_text_width(&text[source_byte..range.start]);
+                let start = source_column;
+                let end = start + source_text_width(&text[range.clone()]);
+                source_byte = range.end;
+                source_column = end;
+                project_hyperlink_columns(&source.hyperlinks, start..end, prefix_columns)
+            };
             HyperlinkLine {
                 line,
                 hyperlinks,
@@ -682,9 +864,7 @@ fn push_link_range(line: &mut HyperlinkLine, range: Range<usize>, link: &Termina
         return;
     }
     if let Some(previous) = line.hyperlinks.last_mut()
-        && previous.destination == link.destination
-        && previous.destination_kind == link.destination_kind
-        && previous.markdown_source == link.markdown_source
+        && previous.same_occurrence(link)
         && previous.columns.end == range.start
     {
         previous.columns.end = range.end;
@@ -693,15 +873,10 @@ fn push_link_range(line: &mut HyperlinkLine, range: Range<usize>, link: &Termina
     line.hyperlinks.push(link.with_columns(range));
 }
 
-pub(crate) fn web_links_in_text(text: &str) -> Vec<TerminalHyperlink> {
-    let mut links = Vec::new();
-    let mut search_from = 0usize;
-    let mut source_byte = 0usize;
-    let mut source_column = 0usize;
-    for raw_token in text.split_whitespace() {
-        let Some(relative_start) = text[search_from..].find(raw_token) else {
-            continue;
-        };
+fn web_link_ranges(text: &str) -> impl Iterator<Item = (Range<usize>, String)> + '_ {
+    let mut search_from = 0;
+    text.split_whitespace().filter_map(move |raw_token| {
+        let relative_start = text[search_from..].find(raw_token)?;
         let raw_start = search_from + relative_start;
         search_from = raw_start + raw_token.len();
         let trimmed_start = raw_token
@@ -709,18 +884,36 @@ pub(crate) fn web_links_in_text(text: &str) -> Vec<TerminalHyperlink> {
             .unwrap_or(raw_token.len());
         let trimmed_end = trailing_url_end(&raw_token[trimmed_start..]) + trimmed_start;
         if trimmed_start >= trimmed_end {
-            continue;
+            return None;
         }
-        let candidate = &raw_token[trimmed_start..trimmed_end];
-        let Some(destination) = web_destination(candidate) else {
-            continue;
-        };
-        let candidate_start = raw_start + trimmed_start;
+        let range = raw_start + trimmed_start..raw_start + trimmed_end;
+        let destination = web_destination(&text[range.clone()])?;
+        Some((range, destination))
+    })
+}
+
+pub(crate) fn web_links_in_text(text: &str) -> Vec<TerminalHyperlink> {
+    web_links_in_text_at(text, /*markdown_offset*/ None)
+}
+
+pub(crate) fn web_links_in_text_at(
+    text: &str,
+    markdown_offset: Option<usize>,
+) -> Vec<TerminalHyperlink> {
+    let mut links = Vec::new();
+    let mut source_byte = 0usize;
+    let mut source_column = 0usize;
+    for (range, destination) in web_link_ranges(text) {
+        let candidate_start = range.start;
         // Measure disjoint prefixes so scanning a draft with many URLs stays linear.
-        source_column += display_width(&text[source_byte..candidate_start]);
+        source_column += source_text_width(&text[source_byte..candidate_start]);
         source_byte = candidate_start;
-        let end = source_column + display_width(candidate);
-        links.push(TerminalHyperlink::web(source_column..end, destination));
+        let end = source_column + source_text_width(&text[range]);
+        let mut link = TerminalHyperlink::web(source_column..end, destination);
+        if let Some(offset) = markdown_offset {
+            link.source.origin = LinkOrigin::Bare(offset + candidate_start);
+        }
+        links.push(link);
     }
     links
 }
@@ -782,6 +975,13 @@ fn trailing_url_end(candidate: &str) -> usize {
         end -= ch.len_utf8();
     }
     end
+}
+
+pub(crate) fn markdown_destination(destination: &str) -> Option<String> {
+    if crate::thread_links::thread_id(destination).is_some() {
+        return Some(destination.to_string());
+    }
+    web_destination(destination)
 }
 
 pub(crate) fn web_destination(destination: &str) -> Option<String> {
@@ -1062,6 +1262,28 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use ratatui::style::Style;
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_links_exclude_devices_and_pipes() {
+        for name in [r"C:\work\NUL.txt", r"\\server\pipe\status"] {
+            assert_eq!(file_url(Path::new(name)), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_file_links_keep_drive_like_posix_directories_distinct() {
+        for name in ["C|", "C:", "c:"] {
+            let path = std::path::PathBuf::from(format!("/{name}/work/chart.png"));
+            let url = file_url(&path).unwrap();
+            let reopened = url::Url::parse(url.as_str())
+                .unwrap()
+                .to_file_path()
+                .unwrap();
+            assert_eq!(reopened, path);
+        }
+    }
 
     #[test]
     fn only_web_destinations_receive_osc8() {

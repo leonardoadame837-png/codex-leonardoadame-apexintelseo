@@ -1,5 +1,6 @@
 //! Checks that remote timing measures each observation, not client delays or cell lifetime.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -10,12 +11,12 @@ use codex_code_mode::CodeModeSessionProvider;
 use codex_code_mode::ExecuteRequest;
 use codex_code_mode::GrpcCodeModeSessionProvider;
 use codex_code_mode::NoopCodeModeSessionDelegate;
-use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
 use codex_code_mode::RuntimeResponse;
 use codex_code_mode::WaitOutcome;
 use codex_code_mode::WaitRequest;
 use codex_code_mode_protocol::grpc;
 use codex_code_mode_protocol::grpc::code_mode_host_client::CodeModeHostClient;
+use codex_core::ProcessOwnedGrpcCodeModeSessionProvider;
 use pretty_assertions::assert_eq;
 use tokio::time::sleep;
 use tokio::time::timeout;
@@ -66,6 +67,7 @@ async fn execution_timing_includes_javascript_but_excludes_delayed_reads() -> Re
                     "const until = Date.now() + 150; while (Date.now() < until) {{}} \
                      await new Promise(resolve => setTimeout(resolve, 150)); {suffix}"
                 ),
+                namespace_instructions: HashMap::new(),
                 enabled_tools: Vec::new(),
                 yield_time_ms: Some(/*value*/ 5_000),
                 max_output_tokens: Some(/*value*/ 1_000),
@@ -118,7 +120,7 @@ async fn execution_timing_includes_javascript_but_excludes_delayed_reads() -> Re
 /// the client reads its initial response, including JavaScript computation and timers.
 #[tokio::test]
 async fn stdio_execution_timing_includes_javascript_but_excludes_delayed_reads() -> Result<()> {
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")?,
     );
     let delegate = Arc::new(RecordingDelegate::default());
@@ -139,6 +141,7 @@ async fn stdio_execution_timing_includes_javascript_but_excludes_delayed_reads()
                      await new Promise(resolve => setTimeout(resolve, 150)); \
                      notify('finished'); {suffix}"
                     ),
+                    namespace_instructions: HashMap::new(),
                     enabled_tools: Vec::new(),
                     yield_time_ms: Some(/*value*/ 5_000),
                     max_output_tokens: Some(/*value*/ 1_000),
@@ -184,7 +187,7 @@ async fn stdio_execution_timing_includes_javascript_but_excludes_delayed_reads()
 async fn observation_timing_excludes_previous_requests_and_background_time() -> Result<()> {
     let host = HostHarness::start("grpc://127.0.0.1:0").await?;
     let providers: [Arc<dyn CodeModeSessionProvider>; 2] = [
-        Arc::new(ProcessOwnedCodeModeSessionProvider::with_host_program(
+        Arc::new(ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
             codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")?,
         )),
         Arc::new(GrpcCodeModeSessionProvider::new(host.endpoint)),
@@ -199,6 +202,7 @@ async fn observation_timing_excludes_previous_requests_and_background_time() -> 
                 ExecuteRequest {
                     tool_call_id: "call-1".to_string(),
                     source: "await new Promise(() => {});".to_string(),
+                    namespace_instructions: HashMap::new(),
                     enabled_tools: Vec::new(),
                     yield_time_ms: Some(/*value*/ 200),
                     max_output_tokens: Some(/*value*/ 1_000),

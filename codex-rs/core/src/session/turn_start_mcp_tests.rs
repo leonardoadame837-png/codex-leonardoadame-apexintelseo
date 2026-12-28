@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::McpRefreshReason;
+use codex_extension_api::CloudCatalogRefreshOutcome;
 use codex_mcp::McpResourceClient;
 use codex_mcp::McpResourceClientCacheKey;
+use codex_protocol::models::ResponseInputItem;
 use pretty_assertions::assert_eq;
 
 struct Recorder {
@@ -15,6 +17,19 @@ struct Recorder {
 }
 
 impl codex_extension_api::TurnLifecycleContributor for Recorder {
+    fn refresh_cloud_catalog<'a>(
+        &'a self,
+        _input: codex_extension_api::CloudCatalogRefreshInput<'a>,
+    ) -> codex_extension_api::ExtensionFuture<'a, CloudCatalogRefreshOutcome> {
+        Box::pin(async move {
+            self.keys
+                .lock()
+                .expect("recorded keys")
+                .push(self.client.cache_key());
+            CloudCatalogRefreshOutcome::UNCHANGED
+        })
+    }
+
     fn refresh_catalog_for_step<'a>(
         &'a self,
         _input: codex_extension_api::CatalogRefreshInput<'a>,
@@ -62,19 +77,24 @@ async fn step_discovery_reconciles_mcp_skips_prewarm_and_releases_lock_on_cancel
         .new_startup_prewarm_turn_with_sub_id(INITIAL_SUBMIT_ID.to_owned())
         .await;
     session
-        .mcp_runtime_for_step(&prewarm, &[], &[], &HashSet::new())
-        .await;
+        .mcp_runtime_for_step(
+            &prewarm,
+            &prewarm.model_info().slug,
+            &[],
+            /*captured_executor_discovery_v2*/ None,
+            &[],
+            &HashSet::new(),
+        )
+        .await
+        .expect("prepare MCP without cloud callbacks");
     assert!(recorder.keys.lock().expect("recorded keys").is_empty());
     let initial_key = recorder.client.cache_key();
 
     session
-        .spawn_task(
+        .spawn_held_turn(
             Arc::clone(&turn_context),
-            Vec::new(),
-            HeldStepTask {
-                kind: TaskKind::Regular,
-                finish: Arc::new(tokio::sync::Notify::new()),
-            },
+            TurnKind::Regular,
+            Arc::new(tokio::sync::Notify::new()),
         )
         .await;
     session.mark_mcp_runtime_dirty(McpRefreshReason::ExplicitInvalidation);
@@ -96,11 +116,22 @@ async fn step_discovery_reconciles_mcp_skips_prewarm_and_releases_lock_on_cancel
 
     // Prewarm also skips discovery while a regular turn is preparing a step.
     session
-        .mcp_runtime_for_step(&prewarm, &[], &[], &HashSet::new())
-        .await;
+        .mcp_runtime_for_step(
+            &prewarm,
+            &prewarm.model_info().slug,
+            &[],
+            /*captured_executor_discovery_v2*/ None,
+            &[],
+            &HashSet::new(),
+        )
+        .await
+        .expect("prepare MCP without cloud callbacks");
     assert_eq!(recorder.keys.lock().expect("recorded keys").len(), 1);
+    let mut waiting = Box::pin(session.lock_cloud_catalogs());
+    assert!(futures::poll!(&mut waiting).is_pending());
     cancellation.cancel();
     assert!(capture.await.is_err());
+    assert!(futures::poll!(&mut waiting).is_ready());
 
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -122,27 +153,177 @@ async fn step_discovery_reconciles_mcp_skips_prewarm_and_releases_lock_on_cancel
     assert!(keys[1] == prepared_key);
     assert!(keys[2] != prepared_key);
     assert!(keys[2] == recorder.client.cache_key());
-    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    session
+        .ensure_cloud_catalogs()
+        .await
+        .expect("late startup is a no-op after a real step");
+    assert_eq!(recorder.keys.lock().expect("recorded keys").len(), 3);
+    session.abort_turn(TurnAbortReason::Interrupted).await;
 }
 
-/// Explicit refresh overlaps providers under one lock and retains publication while a sibling waits.
+async fn catalog_session() -> (Arc<Session>, Arc<Recorder>) {
+    let (mut session, _) = make_session_and_context().await;
+    let recorder = Arc::new(Recorder {
+        client: McpResourceClient::new(Arc::clone(&session.services.mcp_runtime)),
+        ready: Arc::new(tokio::sync::Barrier::new(1)),
+        pause: Default::default(),
+        keys: Default::default(),
+        discovered: Default::default(),
+    });
+    let mut builder = codex_extension_api::ExtensionRegistryBuilder::new();
+    builder.turn_lifecycle_contributor(recorder.clone());
+    session.services.extensions = Arc::new(builder.build());
+    (Arc::new(session), recorder)
+}
+
+#[tokio::test]
+async fn ensure_cloud_catalogs_runs_once_and_preserves_explicit_refreshes() {
+    let (session, recorder) = catalog_session().await;
+    // A speculative snapshot is not itself a discovery.
+    let prewarm = session
+        .new_startup_prewarm_turn_with_sub_id(INITIAL_SUBMIT_ID.to_owned())
+        .await;
+    session
+        .capture_step_context(prewarm, &CancellationToken::new())
+        .await
+        .expect("capture warmup tools");
+    session
+        .ensure_cloud_catalogs()
+        .await
+        .expect("first discovery");
+    session
+        .ensure_cloud_catalogs()
+        .await
+        .expect("already discovered");
+    assert_eq!(recorder.keys.lock().expect("recorded keys").len(), 1);
+
+    session
+        .refresh_cloud_plugins()
+        .await
+        .expect("first refresh");
+    session
+        .ensure_cloud_catalogs()
+        .await
+        .expect("already refreshed");
+    assert_eq!(recorder.keys.lock().expect("recorded keys").len(), 2);
+    session
+        .refresh_cloud_plugins()
+        .await
+        .expect("second refresh");
+    assert_eq!(recorder.keys.lock().expect("recorded keys").len(), 3);
+}
+
+#[tokio::test]
+async fn ensure_cloud_catalogs_yields_to_cancelled_pending_invalidation() {
+    let (session, recorder) = catalog_session().await;
+    let guard = session.lock_cloud_catalogs().await;
+    let mut initial = Box::pin(session.ensure_cloud_catalogs());
+    let mut explicit = Box::pin(session.refresh_cloud_plugins());
+    assert!(futures::poll!(&mut initial).is_pending());
+    assert!(futures::poll!(&mut explicit).is_pending());
+    drop(explicit);
+    drop(guard);
+    initial.await.expect("late startup");
+    assert!(recorder.keys.lock().expect("recorded keys").is_empty());
+}
+
+/// Startup may still be waiting at the old deadline. Its lookup budget starts
+/// when it gets the lock, and its caller retains ownership throughout.
+#[tokio::test]
+async fn idle_prewarm_lookup_budget_starts_at_lock_acquisition() {
+    use std::time::Duration;
+    struct StalledLookup(tokio::sync::Notify);
+    impl codex_extension_api::TurnLifecycleContributor for StalledLookup {
+        fn refresh_cloud_catalog<'a>(
+            &'a self,
+            _input: codex_extension_api::CloudCatalogRefreshInput<'a>,
+        ) -> codex_extension_api::ExtensionFuture<'a, CloudCatalogRefreshOutcome> {
+            Box::pin(async move {
+                self.0.notify_one();
+                std::future::pending().await
+            })
+        }
+    }
+    let (mut session, _) = make_session_and_context().await;
+    let lookup = Arc::new(StalledLookup(Default::default()));
+    let mut builder = codex_extension_api::ExtensionRegistryBuilder::new();
+    builder.turn_lifecycle_contributor(lookup.clone());
+    session.services.extensions = Arc::new(builder.build());
+    let session = Arc::new(session);
+    let startup = session.lock_cloud_catalogs().await;
+    tokio::time::pause();
+    let budget = Duration::from_secs(5);
+    let mut refresh = Box::pin(session.prewarm_cloud_plugins_while_idle(budget));
+    assert!(futures::poll!(&mut refresh).is_pending());
+    tokio::time::advance(2 * budget).await;
+    assert!(futures::poll!(&mut refresh).is_pending());
+    drop(startup);
+
+    assert!(futures::poll!(&mut refresh).is_pending());
+    lookup.0.notified().await;
+    tokio::time::advance(budget - Duration::from_millis(1)).await;
+    assert!(futures::poll!(&mut refresh).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(refresh.await.is_err());
+
+    let startup = session.lock_cloud_catalogs().await;
+    let mut refresh = Box::pin(session.prewarm_cloud_plugins_while_idle(budget));
+    assert!(futures::poll!(&mut refresh).is_pending());
+    tokio::time::advance(budget).await;
+    assert!(futures::poll!(&mut refresh).is_pending());
+    drop(startup);
+    assert!(futures::poll!(&mut refresh).is_pending());
+    lookup.0.notified().await;
+    drop(refresh);
+    let mut next_lock = Box::pin(session.lock_cloud_catalogs());
+    let std::task::Poll::Ready(guard) = futures::poll!(&mut next_lock) else {
+        panic!("dropping the caller must release the lock immediately");
+    };
+    drop(guard);
+
+    let mut refresh = Box::pin(session.prewarm_cloud_plugins_while_idle(budget));
+    assert!(futures::poll!(&mut refresh).is_pending());
+    session.end_cloud_plugin_prewarm_idle();
+    tokio::time::advance(budget - Duration::from_millis(1)).await;
+    assert!(futures::poll!(&mut refresh).is_pending());
+    tokio::time::timeout(Duration::from_millis(10), refresh)
+        .await
+        .expect("early admission should preserve the original deadline")
+        .expect("yielding to the turn is a normal completion");
+}
+
+#[tokio::test]
+async fn cloud_refresh_stops_waiting_for_catalog_lock_on_shutdown() {
+    let (session, _) = make_session_and_context().await;
+    let session = Arc::new(session);
+    let _guard = session.lock_cloud_catalogs().await;
+    let mut refresh = Box::pin(session.refresh_cloud_plugins());
+    assert!(futures::poll!(&mut refresh).is_pending());
+    session.cancel_cloud_catalog_refreshes();
+    let std::task::Poll::Ready(result) = futures::poll!(&mut refresh) else {
+        panic!("shutdown must stop the refresh from waiting for the catalog lock");
+    };
+    result.expect("shutdown is a normal completion");
+}
+
+/// A published catalog queues MCP prewarm while a sibling is still holding up the refresh.
 #[tokio::test]
 async fn explicit_cloud_refresh_runs_concurrently_and_awaits_all_results() {
     struct CatalogGate {
         entered: Arc<tokio::sync::Barrier>,
         finish: tokio::sync::Notify,
-        result: Result<(), &'static str>,
+        outcome: CloudCatalogRefreshOutcome,
     }
 
     impl codex_extension_api::TurnLifecycleContributor for CatalogGate {
         fn refresh_cloud_catalog<'a>(
             &'a self,
             _input: codex_extension_api::CloudCatalogRefreshInput<'a>,
-        ) -> codex_extension_api::ExtensionFuture<'a, Result<(), String>> {
+        ) -> codex_extension_api::ExtensionFuture<'a, CloudCatalogRefreshOutcome> {
             Box::pin(async move {
                 self.entered.wait().await;
                 self.finish.notified().await;
-                self.result.map_err(str::to_string)
+                self.outcome.clone()
             })
         }
     }
@@ -152,17 +333,25 @@ async fn explicit_cloud_refresh_runs_concurrently_and_awaits_all_results() {
     let failing = Arc::new(CatalogGate {
         entered: Arc::clone(&entered),
         finish: Default::default(),
-        result: Err("plugin discovery failed"),
+        outcome: CloudCatalogRefreshOutcome {
+            result: Err("skill discovery failed".to_string()),
+            needs_mcp_refresh: false,
+        },
     });
     let succeeding = Arc::new(CatalogGate {
         entered: Arc::clone(&entered),
         finish: Default::default(),
-        result: Ok(()),
+        outcome: CloudCatalogRefreshOutcome {
+            result: Ok(()),
+            needs_mcp_refresh: true,
+        },
     });
     let mut builder = codex_extension_api::ExtensionRegistryBuilder::new();
     builder.turn_lifecycle_contributor(failing.clone());
     builder.turn_lifecycle_contributor(succeeding.clone());
     session.services.extensions = Arc::new(builder.build());
+    let (tx, prewarm_requests) = async_channel::bounded(1);
+    session.mcp_prewarm_tx = tx;
     let session = Arc::new(session);
     let mut refresh = Box::pin(session.refresh_cloud_plugins());
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -179,14 +368,19 @@ async fn explicit_cloud_refresh_runs_concurrently_and_awaits_all_results() {
     assert!(futures::poll!(&mut lock).is_pending());
     drop(lock);
 
-    failing.finish.notify_one();
+    assert!(prewarm_requests.is_empty());
+    succeeding.finish.notify_one();
     assert!(futures::poll!(&mut refresh).is_pending());
     assert!(session.mcp_refresh.is_pending());
-    succeeding.finish.notify_one();
+    prewarm_requests
+        .try_recv()
+        .expect("the worker must be notified before the remaining provider finishes");
+    failing.finish.notify_one();
     assert_eq!(
         refresh.await.expect_err("one provider failed").to_string(),
-        "plugin discovery failed"
+        "skill discovery failed"
     );
+    assert!(prewarm_requests.is_empty());
     drop(
         tokio::time::timeout(
             std::time::Duration::from_secs(5),

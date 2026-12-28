@@ -1,5 +1,4 @@
-//! Transcript and Vim search defaults yield to explicit bindings; explicit search conflicts
-//! remain configuration errors.
+//! Fallback shortcuts yield to explicit bindings in overlapping contexts.
 
 use super::bindings::configured_binding_for_action;
 use super::*;
@@ -25,27 +24,37 @@ impl Default for VimSearchKeymap {
     }
 }
 
-impl RuntimeKeymap {
-    pub(super) fn configure_search(&mut self, config: &TuiKeymap) -> Result<(), String> {
-        for context in [KeymapContext::Global, KeymapContext::Pager] {
-            let setting = match context {
-                KeymapContext::Global => &config.global.find_transcript,
-                _ => &config.pager.find,
+impl RuntimeKeymapData {
+    pub(super) fn configure_fallback_bindings(
+        &mut self,
+        config: &TuiKeymap,
+        pane_chords: &[chords::RuntimeChordBinding],
+    ) -> Result<(), String> {
+        for (context, name) in [
+            (KeymapContext::Global, "back"),
+            (KeymapContext::Global, "forward"),
+            (KeymapContext::Global, "find_transcript"),
+            (KeymapContext::Pager, "find"),
+            (KeymapContext::Pager, "mark_markdown"),
+        ] {
+            let target = bindings::KeymapActionId {
+                context,
+                action: name,
             };
-            if setting.is_some() {
+            if configured_binding_for_action(config, target).is_some_and(Option::is_some) {
                 continue;
             }
-            let find_action = bindings::KeymapActionId {
-                context,
-                action: if context == KeymapContext::Global {
-                    "find_transcript"
-                } else {
-                    "find"
-                },
-            };
             let conflicts = |action: bindings::KeymapActionId| {
-                action.overlaps(find_action)
-                    || context == KeymapContext::Global && action.context == KeymapContext::Approval
+                action.overlaps(target)
+                    || name == "mark_markdown"
+                        && KeymapContextSet::transcript().contains_action(action)
+                    || name == "find_transcript" && action.context == KeymapContext::Approval
+            };
+            // Back and Forward must also yield to existing workspace prefixes.
+            let pane_chords = if target.is_view_navigation() {
+                pane_chords
+            } else {
+                &[]
             };
             let configured: Vec<_> = runtime_action_bindings(self)
                 .filter(|action| {
@@ -58,17 +67,23 @@ impl RuntimeKeymap {
                     self.chords
                         .bindings
                         .iter()
+                        .chain(pane_chords)
                         .filter(|chord| conflicts(chord.action))
                         .map(|chord| chord.chord.prefix),
                 )
                 .collect();
-            let bindings = match context {
-                KeymapContext::Global => &mut self.app.find_transcript,
+            let bindings = match name {
+                "back" => &mut self.app.back,
+                "forward" => &mut self.app.forward,
+                "find_transcript" => &mut self.app.find_transcript,
+                "mark_markdown" => &mut self.pager.mark_markdown,
                 _ => &mut self.pager.find,
             };
             bindings.retain(|binding| {
                 let (code, modifiers) = binding.parts();
-                !configured.is_pressed(KeyEvent::new(code, modifiers))
+                let event = KeyEvent::new(code, modifiers);
+                !configured.is_pressed(event)
+                    && !(target.is_view_navigation() && self.chords.leader.is_pressed(event))
             });
         }
         let others: Vec<_> = runtime_action_bindings(self)

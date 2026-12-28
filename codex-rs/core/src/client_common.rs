@@ -1,4 +1,6 @@
+use crate::agent::helper_daybreak::turn::SavedProgramResolution;
 pub use codex_api::ResponseEvent;
+use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::models::BaseInstructions;
@@ -44,6 +46,14 @@ pub struct Prompt {
     pub(crate) prompt_cache_ttl: Option<crate::PromptCacheTtl>,
 
     pub(crate) cyber_access_program: Option<codex_protocol::turn_input::CyberAccessProgram>,
+
+    /// Bind each request, including retries and compaction, to the saved choice's owner.
+    #[serde(skip)]
+    pub(crate) saved_program: Option<Arc<SavedProgramResolution>>,
+
+    /// Owned by this live attempt, never included in model context or trace replay.
+    #[serde(skip)]
+    pub(crate) retry_route: Option<Arc<crate::session::cyber_fallback::RetryRoute>>,
 }
 
 impl Default for Prompt {
@@ -57,6 +67,8 @@ impl Default for Prompt {
             output_schema_strict: true,
             prompt_cache_ttl: None,
             cyber_access_program: None,
+            saved_program: None,
+            retry_route: None,
         }
     }
 }
@@ -70,6 +82,30 @@ impl Prompt {
         normalize_image_details(&mut input, model_info);
         input
     }
+}
+
+/// Apply the same model and provider restrictions to model requests and MCP calls.
+pub(crate) fn service_tier_for_request(
+    provider: &ModelProviderInfo,
+    model: &ModelInfo,
+    service_tier: Option<String>,
+) -> Option<String> {
+    model
+        .service_tier_for_request(service_tier)
+        .filter(|tier| provider_allows_service_tier(provider, model, tier))
+}
+
+pub(crate) fn provider_allows_service_tier(
+    provider: &ModelProviderInfo,
+    model: &ModelInfo,
+    service_tier: &str,
+) -> bool {
+    // Bedrock requires an advertised tier, even for Flex.
+    !provider.is_amazon_bedrock()
+        || model
+            .service_tiers
+            .iter()
+            .any(|tier| tier.id == service_tier)
 }
 
 fn normalize_image_details(items: &mut [ResponseItem], model_info: &ModelInfo) {
@@ -113,7 +149,7 @@ fn normalize_image_details(items: &mut [ResponseItem], model_info: &ModelInfo) {
     }
 }
 
-fn normalize_image_detail(detail: &mut Option<ImageDetail>, model_info: &ModelInfo) {
+pub(crate) fn normalize_image_detail(detail: &mut Option<ImageDetail>, model_info: &ModelInfo) {
     if model_info.use_responses_lite {
         *detail = None;
     } else if *detail == Some(ImageDetail::Original) && !model_info.supports_image_detail_original {
@@ -121,11 +157,20 @@ fn normalize_image_detail(detail: &mut Option<ImageDetail>, model_info: &ModelIn
     }
 }
 
-/// Carries the hook price and whether the response producer has posted the bill.
+/// Whether the producer has posted a response's bill and deferred a turn error.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum ChargePosting {
+    #[default]
+    Unposted,
+    Posted,
+    PostedTurnExhausted,
+}
+
+/// Carries the hook price and the response producer's billing state.
 #[derive(Debug, Default)]
 pub(crate) struct SamplingCharge {
     pub(crate) hooks: codex_hooks::ModelRequestHookOutcome,
-    pub(crate) posted: bool,
+    pub(crate) posting: ChargePosting,
 }
 
 /// Core consumes a terminal event and its hook output together. Other readers
@@ -134,6 +179,46 @@ pub(crate) struct SamplingCharge {
 pub(crate) struct SamplingEvent {
     pub(crate) event: Result<ResponseEvent>,
     pub(crate) hook_output: SamplingCharge,
+}
+
+pub(crate) enum SamplingOutput {
+    Status,
+    Provisional,
+    Accepted,
+}
+
+/// A retryable request holds the response identity and empty item headers until
+/// the model yields content, finalizes an item, or successfully completes.
+pub(crate) fn sampling_output(event: &ResponseEvent) -> SamplingOutput {
+    let accepted = match event {
+        ResponseEvent::ServerModel(_)
+        | ResponseEvent::ModelVerifications(_)
+        | ResponseEvent::SafetyBuffering(_)
+        | ResponseEvent::ServerReasoningIncluded(_)
+        | ResponseEvent::RateLimits(_)
+        | ResponseEvent::ModelsEtag(_)
+        | ResponseEvent::ModelEtag(_) => return SamplingOutput::Status,
+        ResponseEvent::Created { .. }
+        | ResponseEvent::TurnModerationMetadata(_)
+        | ResponseEvent::GuardianAssessment(_)
+        | ResponseEvent::ReasoningSummaryPartAdded { .. } => false,
+        ResponseEvent::Completed { .. } | ResponseEvent::OutputItemDone(_) => true,
+        ResponseEvent::OutputItemAdded(item) => match item {
+            ResponseItem::FunctionCall { arguments, .. } => !arguments.is_empty(),
+            ResponseItem::CustomToolCall { input, .. } => !input.is_empty(),
+            _ => crate::turn_timing::response_item_records_turn_ttft(item),
+        },
+        ResponseEvent::OutputTextDelta(delta)
+        | ResponseEvent::ToolCallInputDelta { delta, .. }
+        | ResponseEvent::ReasoningSummaryDelta { delta, .. }
+        | ResponseEvent::ReasoningContentDelta { delta, .. }
+        | ResponseEvent::ReasoningSummaryDone { text: delta, .. } => !delta.is_empty(),
+    };
+    if accepted {
+        SamplingOutput::Accepted
+    } else {
+        SamplingOutput::Provisional
+    }
 }
 
 /// The provider's usage and the hook's contribution describe the same
@@ -165,6 +250,7 @@ impl From<Result<ResponseEvent>> for SamplingEvent {
 
 /// A sampling consumer receives the hook outcome with the provider event it settles.
 pub(crate) struct SamplingStream {
+    pub(crate) upstream_request_id: Option<String>,
     pub(crate) routing_affinity: Option<codex_http_client::ChatGptRoutingAffinity>,
     pub(crate) rx_event: mpsc::Receiver<SamplingEvent>,
     pub(crate) interrupt: Option<oneshot::Sender<codex_api::ResponseInterrupt>>,

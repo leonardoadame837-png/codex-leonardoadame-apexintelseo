@@ -43,15 +43,19 @@ fn elastic_root_preparation_preserves_captured_messages() {
         retained_assistants: Vec::new(),
         delivered_messages: Vec::new(),
         retained_user_sources: vec![retained.clone()],
-        handoff_boundaries: Vec::new(),
         latest_user_turn_id: None,
         missing_root_instructions: true,
         missing_assistant_context: false,
         missing_verified_answers: false,
     };
     input.user_messages[0].message = GuardianRootMessage::User(retained.text.clone());
-    let fixed = root::prepare_root_context(&input, vec![legacy.clone()], ContextBudgeting::Fixed);
-    let elastic = root::prepare_root_context(&input, vec![legacy], ContextBudgeting::Elastic);
+    let captured = root::RootConversationInput::new(
+        root::prepare_root_candidates(&input, [legacy.clone()], ContextBudgeting::Fixed),
+        Vec::new(),
+        move || root::prepare_root_candidates(&input, [legacy.clone()], ContextBudgeting::Elastic),
+    );
+    let fixed = captured.prepare(ContextBudgeting::Fixed);
+    let elastic = captured.prepare(ContextBudgeting::Elastic);
     let mut expected = vec![GuardianRootMessage::User(text); ROOT_RECORDS];
     expected[0] = GuardianRootMessage::User(retained.text);
     expected.insert(
@@ -64,13 +68,57 @@ fn elastic_root_preparation_preserves_captured_messages() {
 }
 
 #[test]
+fn worker_excerpt_keeps_the_gap_notice_only_alongside_assistant_context() {
+    let question = [codex_protocol::models::ContentItem::OutputText {
+        text: "Should I wait?".to_owned(),
+        annotations: None,
+        logprobs: None,
+    }];
+    let mut input = RootConversationCandidates {
+        user_messages: vec![RootMessageCandidate {
+            order: Some(RetainedContextOrder::Local(2)),
+            message: GuardianRootMessage::User("Yes.".to_owned()),
+        }],
+        assistant_messages: vec![root::RootAssistantCandidate {
+            message_id: None,
+            order: Some(RetainedContextOrder::Local(1)),
+            content: root::RootAssistantContent::Text(&question),
+        }],
+        retained_assistants: Vec::new(),
+        delivered_messages: Vec::new(),
+        retained_user_sources: Vec::new(),
+        latest_user_turn_id: None,
+        missing_root_instructions: false,
+        missing_assistant_context: true,
+        missing_verified_answers: false,
+    };
+    let capture = |input: &RootConversationCandidates<'_>| {
+        let fixed = root::prepare_root_candidates(input, [], ContextBudgeting::Fixed);
+        root::RootConversationInput::new(fixed, Vec::new(), || unreachable!())
+    };
+    let root = capture(&input);
+    assert_eq!(
+        root.assistant_excerpt()
+            .unwrap()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            GuardianRootMessage::IncompleteAssistantContext,
+            GuardianRootMessage::Assistant("Should I wait?".to_owned()),
+        ]
+    );
+    input.assistant_messages.clear();
+    assert!(capture(&input).assistant_excerpt().is_none());
+}
+
+#[test]
 fn elastic_repl_rendering_keeps_stored_text_images_and_omissions() {
     const TEXT_BYTES: usize = 32_001;
     const STORAGE_OMISSIONS: u64 = 7;
     let text = "x".repeat(TEXT_BYTES);
     let image = UserInput::Image {
         image: ImageReference::Inline {
-            image_url: "data:image/png;base64,original".to_owned(),
+            image_url: Arc::from("data:image/png;base64,original"),
         },
         detail: None,
     };
@@ -230,7 +278,9 @@ fn build_guardian_prompt_truncates_oversized_approval_reason() -> Result<(), Sec
         codex_utils_output_truncation::TruncationPolicy::Tokens(/*tokens*/ 512),
     );
 
+    let removed = approval_reason.len() - expected_reason.len();
     let action = crate::PlannedAction {
+        arguments_truncated: false,
         kind: crate::PlannedActionKind::Command {
             json: serde_json::json!({
                 "tool": "exec_command",
@@ -258,6 +308,10 @@ fn build_guardian_prompt_truncates_oversized_approval_reason() -> Result<(), Sec
         &[],
     )?;
 
+    assert_eq!(
+        context.truncated.per_item,
+        [(crate::ElasticSection::PlannedAction, removed)].into()
+    );
     let items = context.into_user_inputs()?;
     let reason_item = items
         .iter()

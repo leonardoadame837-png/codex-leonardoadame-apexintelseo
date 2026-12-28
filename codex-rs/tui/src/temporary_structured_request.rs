@@ -19,7 +19,6 @@ use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use color_eyre::eyre::eyre;
 use serde_json::Value;
@@ -50,7 +49,7 @@ pub(crate) struct TemporaryStructuredThreadOptions {
 ///
 /// Structured prompts can contain untrusted transcript text, so the effective app-server config is
 /// read first and every MCP server is explicitly disabled alongside built-in and extension tools.
-/// As on desktop, title threads request read-only permissions and the `never` approval policy.
+/// Title threads request read-only permissions and prefer `never` when allowed by the server.
 pub(crate) async fn start_temporary_thread(
     request_handle: &AppServerRequestHandle,
     options: TemporaryStructuredThreadOptions,
@@ -62,7 +61,7 @@ pub(crate) async fn start_temporary_thread(
         cwd,
         active_permission_profile,
     } = options;
-    let (source, permissions, approval_policy) = match kind {
+    let (source, permissions, preferred_approval_policy) = match kind {
         TemporaryThreadKind::Title => (
             "thread_title",
             Some(BUILT_IN_PERMISSION_PROFILE_READ_ONLY.to_string()),
@@ -106,6 +105,9 @@ pub(crate) async fn start_temporary_thread(
             "tools.experimental_request_user_input.enabled".to_string(),
             false.into(),
         ),
+        ("tools.history".to_string(), false.into()),
+        ("tools.notes.enabled".to_string(), false.into()),
+        ("tools.notes.recent".to_string(), "none".into()),
         ("tools.update_plan.enabled".to_string(), false.into()),
         ("web_search".to_string(), "disabled".into()),
     ]);
@@ -118,8 +120,14 @@ pub(crate) async fn start_temporary_thread(
     }
     let response: ThreadStartResponse = tokio::time::timeout(STRUCTURED_TURN_TIMEOUT, async {
         // Fail closed if the remote-effective MCP configuration cannot be read.
-        let mut servers =
-            crate::config_update::read_mcp_servers(request_handle, cwd.clone()).await?;
+        let (servers, approval_policy) = tokio::join!(
+            crate::config_update::read_mcp_servers(request_handle, cwd.clone()),
+            crate::config_update::allowed_approval_policy_override(
+                request_handle,
+                preferred_approval_policy,
+            ),
+        );
+        let mut servers = servers?;
         for server in servers.values_mut() {
             *server = serde_json::json!({ "enabled": false });
         }
@@ -163,21 +171,11 @@ pub(crate) async fn start_temporary_thread(
                 "temporary structured thread did not preserve permission profile {expected_profile}"
             ));
         }
-    } else {
-        let profile =
-            PermissionProfile::from_legacy_sandbox_policy_template(&response.sandbox.to_core());
-        if !matches!(profile, PermissionProfile::Managed { .. })
-            || profile
-                .file_system_sandbox_policy()
-                .entries
-                .iter()
-                .any(|entry| entry.access.can_write())
-        {
-            unsubscribe_temporary_thread(request_handle, response.thread.id).await;
-            return Err(eyre!(
-                "temporary structured thread did not start with read-only permissions"
-            ));
-        }
+    } else if !crate::app_server_session::thread_started_with_read_only_sandbox(&response) {
+        unsubscribe_temporary_thread(request_handle, response.thread.id).await;
+        return Err(eyre!(
+            "temporary structured thread did not start with read-only permissions"
+        ));
     }
 
     Ok(response)

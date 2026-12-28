@@ -29,9 +29,10 @@ use codex_protocol::protocol::PatchApplyStatus;
 use codex_protocol::protocol::TurnDiffEvent;
 use codex_shell_command::parse_command::parse_command;
 use codex_utils_path_uri::PathUri;
+use codex_utils_path_uri::RegisteredPath;
 use codex_utils_string::truncate_middle_with_token_budget;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 const REJECTION_MESSAGE_MAX_TOKENS: usize = 900;
@@ -42,7 +43,9 @@ pub(super) fn truncate_rejection_message(message: &str) -> String {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ToolEventCtx<'a> {
+    pub proposal_started_at_ms: Option<i64>,
     pub sandbox_type: Option<codex_protocol::sandbox::SandboxType>,
+    pub executor_environment_id: Option<&'a str>,
     pub model_context: Option<&'a ModelInvocationContext>,
     pub session: &'a Session,
     pub turn: &'a TurnContext,
@@ -61,8 +64,10 @@ impl<'a> ToolEventCtx<'a> {
         turn_diff_tracker: Option<&'a SharedTurnDiffTracker>,
     ) -> Self {
         Self {
+            proposal_started_at_ms: None,
             model_context: None,
             sandbox_type: None,
+            executor_environment_id: None,
             session,
             turn,
             model_info,
@@ -91,25 +96,16 @@ pub(crate) enum ToolEventFailure<'a> {
 }
 
 enum TurnDiffTrackerUpdate<'a> {
-    Track {
-        environment_id: Option<String>,
-        delta: &'a AppliedPatchDelta,
-    },
+    Track(&'a AppliedPatchDelta),
     Invalidate,
     None,
 }
 
-fn tracker_update_for_known_delta<'a>(
-    environment_id: Option<&str>,
-    delta: &'a AppliedPatchDelta,
-) -> TurnDiffTrackerUpdate<'a> {
+fn tracker_update_for_known_delta(delta: &AppliedPatchDelta) -> TurnDiffTrackerUpdate<'_> {
     if delta.is_exact() && delta.is_empty() {
         TurnDiffTrackerUpdate::None
     } else {
-        TurnDiffTrackerUpdate::Track {
-            environment_id: environment_id.map(str::to_string),
-            delta,
-        }
+        TurnDiffTrackerUpdate::Track(delta)
     }
 }
 
@@ -167,35 +163,44 @@ async fn emit_exec_command_begin(ctx: ToolEventCtx<'_>, exec_input: &ExecCommand
             );
     }
     let (plugin_id, script_path) = plugin_attribution_fields(exec_input.plugin_attribution);
-    ctx.session
-        .emit_turn_item_started(
-            ctx.turn,
-            &TurnItem::CommandExecution(CommandExecutionItem {
-                id: ctx.call_id.to_string(),
-                model_context: ctx.model_context.cloned(),
-                sandbox_type: ctx.sandbox_type,
-                plugin_id,
-                script_path,
-                process_id: exec_input.process_id.map(str::to_owned),
-                command: exec_input.command.to_vec(),
-                cwd: exec_input.cwd.clone(),
-                parsed_cmd: exec_input.parsed_cmd.to_vec(),
-                source: exec_input.source,
-                interaction_input: exec_input.interaction_input.map(str::to_owned),
-                status: CommandExecutionStatus::InProgress,
-                aggregated_output: None,
-                exit_code: None,
-                duration: None,
-            }),
-        )
-        .await;
+    let item = CommandExecutionItem {
+        id: ctx.call_id.to_string(),
+        model_context: ctx.model_context.cloned(),
+        sandbox_type: ctx.sandbox_type,
+        executor_environment_id: None,
+        plugin_id,
+        script_path,
+        process_id: exec_input.process_id.map(str::to_owned),
+        command: exec_input.command.to_vec(),
+        cwd: exec_input.cwd.clone(),
+        parsed_cmd: exec_input.parsed_cmd.to_vec(),
+        source: exec_input.source,
+        interaction_input: exec_input.interaction_input.map(str::to_owned),
+        status: CommandExecutionStatus::InProgress,
+        aggregated_output: None,
+        exit_code: None,
+        duration: None,
+    };
+    if let Some(started_at_ms) = ctx.proposal_started_at_ms {
+        ctx.session
+            .send_event(
+                ctx.turn,
+                item.as_legacy_begin_event(ctx.turn.sub_id.clone(), started_at_ms),
+            )
+            .await;
+    } else {
+        ctx.session
+            .emit_turn_item_started(ctx.turn, &TurnItem::CommandExecution(item))
+            .await;
+    }
 }
 // Concrete, allocation-free emitter: avoid trait objects and boxed futures.
 pub(crate) enum ToolEmitter {
     ApplyPatch {
-        changes: HashMap<PathBuf, FileChange>,
+        changes: Arc<HashMap<String, FileChange>>,
         auto_approved: bool,
-        environment_id: Option<String>,
+        // The tracker needs the owner even when the directory cannot be saved.
+        cwd: RegisteredPath,
     },
     UnifiedExec {
         command: Vec<String>,
@@ -208,18 +213,6 @@ pub(crate) enum ToolEmitter {
 }
 
 impl ToolEmitter {
-    pub fn apply_patch_for_environment(
-        changes: HashMap<PathBuf, FileChange>,
-        auto_approved: bool,
-        environment_id: String,
-    ) -> Self {
-        Self::ApplyPatch {
-            changes,
-            auto_approved,
-            environment_id: Some(environment_id),
-        }
-    }
-
     pub fn unified_exec(
         command: &[String],
         cwd: PathUri,
@@ -244,7 +237,7 @@ impl ToolEmitter {
                 Self::ApplyPatch {
                     changes,
                     auto_approved,
-                    ..
+                    cwd,
                 },
                 ToolEventStage::Begin,
             ) => {
@@ -252,8 +245,9 @@ impl ToolEmitter {
                     .emit_turn_item_started(
                         ctx.turn,
                         &TurnItem::FileChange(FileChangeItem {
+                            environment_cwd: Some(cwd.clone()),
                             id: ctx.call_id.to_string(),
-                            changes: changes.clone(),
+                            changes: changes.as_ref().clone(),
                             status: None,
                             auto_approved: Some(*auto_approved),
                             stdout: None,
@@ -263,11 +257,7 @@ impl ToolEmitter {
                     .await;
             }
             (
-                Self::ApplyPatch {
-                    changes,
-                    environment_id,
-                    ..
-                },
+                Self::ApplyPatch { changes, cwd, .. },
                 ToolEventStage::Success {
                     output,
                     applied_patch_delta,
@@ -279,11 +269,12 @@ impl ToolEmitter {
                     PatchApplyStatus::Failed
                 };
                 let tracker_update = applied_patch_delta
-                    .map(|delta| tracker_update_for_known_delta(environment_id.as_deref(), delta))
+                    .map(tracker_update_for_known_delta)
                     .unwrap_or(TurnDiffTrackerUpdate::Invalidate);
                 emit_patch_end(
                     ctx,
-                    changes.clone(),
+                    changes,
+                    cwd,
                     output.stdout.text.clone(),
                     output.stderr.text.clone(),
                     status,
@@ -292,12 +283,13 @@ impl ToolEmitter {
                 .await;
             }
             (
-                Self::ApplyPatch { changes, .. },
+                Self::ApplyPatch { changes, cwd, .. },
                 ToolEventStage::Failure(ToolEventFailure::Output(output)),
             ) => {
                 emit_patch_end(
                     ctx,
-                    changes.clone(),
+                    changes,
+                    cwd,
                     output.stdout.text.clone(),
                     output.stderr.text.clone(),
                     if output.exit_code == 0 {
@@ -310,12 +302,13 @@ impl ToolEmitter {
                 .await;
             }
             (
-                Self::ApplyPatch { changes, .. },
+                Self::ApplyPatch { changes, cwd, .. },
                 ToolEventStage::Failure(ToolEventFailure::Message(message)),
             ) => {
                 emit_patch_end(
                     ctx,
-                    changes.clone(),
+                    changes,
+                    cwd,
                     String::new(),
                     (*message).to_string(),
                     PatchApplyStatus::Failed,
@@ -324,11 +317,7 @@ impl ToolEmitter {
                 .await;
             }
             (
-                Self::ApplyPatch {
-                    changes,
-                    environment_id,
-                    ..
-                },
+                Self::ApplyPatch { changes, cwd, .. },
                 ToolEventStage::Failure(ToolEventFailure::Rejected {
                     message,
                     applied_patch_delta,
@@ -336,14 +325,13 @@ impl ToolEmitter {
             ) => {
                 emit_patch_end(
                     ctx,
-                    changes.clone(),
+                    changes,
+                    cwd,
                     String::new(),
                     (*message).to_string(),
                     PatchApplyStatus::Declined,
                     applied_patch_delta
-                        .map(|delta| {
-                            tracker_update_for_known_delta(environment_id.as_deref(), delta)
-                        })
+                        .map(tracker_update_for_known_delta)
                         .unwrap_or(TurnDiffTrackerUpdate::None),
                 )
                 .await;
@@ -571,6 +559,7 @@ async fn emit_exec_end(
                 id: ctx.call_id.to_string(),
                 model_context: ctx.model_context.cloned(),
                 sandbox_type: ctx.sandbox_type,
+                executor_environment_id: ctx.executor_environment_id.map(str::to_owned),
                 plugin_id,
                 script_path,
                 process_id: exec_input.process_id.map(str::to_owned),
@@ -598,7 +587,8 @@ fn plugin_attribution_fields(
 
 async fn emit_patch_end(
     ctx: ToolEventCtx<'_>,
-    changes: HashMap<PathBuf, FileChange>,
+    changes: &HashMap<String, FileChange>,
+    cwd: &RegisteredPath,
     stdout: String,
     stderr: String,
     status: PatchApplyStatus,
@@ -608,8 +598,9 @@ async fn emit_patch_end(
         .emit_turn_item_completed(
             ctx.turn,
             TurnItem::FileChange(FileChangeItem {
+                environment_cwd: Some(cwd.clone()),
                 id: ctx.call_id.to_string(),
-                changes,
+                changes: changes.clone(),
                 status: Some(status),
                 auto_approved: None,
                 stdout: Some(stdout),
@@ -623,11 +614,8 @@ async fn emit_patch_end(
             let mut guard = tracker.lock().await;
             let had_unified_diff = guard.has_unified_diff();
             let tracker_changed = match tracker_update {
-                TurnDiffTrackerUpdate::Track {
-                    environment_id,
-                    delta,
-                } => {
-                    guard.track_delta(environment_id.as_deref().unwrap_or_default(), delta);
+                TurnDiffTrackerUpdate::Track(delta) => {
+                    guard.track_delta(cwd.environment_id.as_str(), delta);
                     true
                 }
                 TurnDiffTrackerUpdate::Invalidate => {
@@ -689,9 +677,9 @@ mod tests {
         .expect("apply patch");
 
         ToolEmitter::ApplyPatch {
-            changes: HashMap::new(),
+            changes: Arc::default(),
             auto_approved: false,
-            environment_id: None,
+            cwd: RegisteredPath::new("local".into(), cwd),
         }
         .finish(
             ToolEventCtx::new(
@@ -791,14 +779,12 @@ mod tests {
                     "call-id",
                     Some(&tracker),
                 ),
-                HashMap::new(),
+                &HashMap::new(),
+                &RegisteredPath::new("local".into(), cwd.clone()),
                 String::new(),
                 String::new(),
                 PatchApplyStatus::Completed,
-                TurnDiffTrackerUpdate::Track {
-                    environment_id: None,
-                    delta: &delta,
-                },
+                TurnDiffTrackerUpdate::Track(&delta),
             )
             .await;
 
@@ -836,7 +822,7 @@ mod tests {
         )
         .await
         .expect("apply patch");
-        tracker.lock().await.track_delta("", &delta);
+        tracker.lock().await.track_delta("local", &delta);
 
         emit_patch_end(
             ToolEventCtx::new(
@@ -846,7 +832,8 @@ mod tests {
                 "call-id",
                 Some(&tracker),
             ),
-            HashMap::new(),
+            &HashMap::new(),
+            &RegisteredPath::new("local".into(), cwd.clone()),
             String::new(),
             String::new(),
             PatchApplyStatus::Completed,

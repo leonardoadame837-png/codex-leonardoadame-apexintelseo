@@ -1,5 +1,6 @@
 use codex_config::test_support::CloudConfigBundleFixture;
 use codex_config::types::AuthCredentialsStoreMode;
+use codex_core::CompositePluginProvider;
 use codex_core::ModelClient;
 use codex_core::NewThread;
 use codex_core::Prompt;
@@ -38,6 +39,7 @@ use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::Settings;
 use codex_protocol::config_types::Verbosity;
 use codex_protocol::error::CodexErr;
+use codex_protocol::items::TurnItem;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::DEFAULT_IMAGE_DETAIL;
@@ -56,13 +58,14 @@ use codex_protocol::models::WebSearchAction;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
-use codex_protocol_test_support::uuid_v7_item_id_generator_for_test;
+use codex_thread_context_ids_test_support::thread_context_ids;
 use core_test_support::TestCodexResponsesRequestKind;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::load_default_config_for_test;
@@ -73,6 +76,7 @@ use core_test_support::responses::ev_completed_with_tokens;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_message_item_added;
 use core_test_support::responses::ev_output_text_delta;
+use core_test_support::responses::ev_reasoning_item;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_once_match;
@@ -88,6 +92,7 @@ use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
+use core_test_support::wait_for_event_match;
 use futures::StreamExt;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -254,6 +259,91 @@ async fn responses_request_uses_implicit_default_tier_for_bedrock() -> anyhow::R
             "provider={provider_id}",
         );
     }
+    Ok(())
+}
+
+#[test_case::test_case(AMAZON_BEDROCK_PROVIDER_ID; "mantle")]
+#[test_case::test_case(AMAZON_BEDROCK_RUNTIME_PROVIDER_ID; "runtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bedrock_function_continuation_replays_assistant_commentary(
+    provider_id: &'static str,
+) -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let mut commentary = ev_assistant_message("msg_progress", "Checking.");
+    commentary["item"]["phase"] = json!("commentary");
+    commentary["item"]["content"] = json!([
+        {"type": "output_text", "text": "Checking.", "annotations": [], "logprobs": []},
+        {"type": "output_text", "text": "Source", "annotations": [{
+            "type": "url_citation", "url": "https://example.org", "title": "Source",
+            "start_index": 0, "end_index": 6
+        }]}
+    ]);
+    let expected_content = commentary["item"]["content"].clone();
+    let reasoning = ev_reasoning_item("rs_plan", &[], &[]);
+    let mut answer = ev_assistant_message("msg_answer", "Checked.");
+    answer["item"]["phase"] = json!("final_answer");
+    answer["item"]["content"][0]["annotations"] = json!([]);
+    let mock = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                commentary,
+                reasoning.clone(),
+                ev_function_call(
+                    "plan",
+                    "update_plan",
+                    r#"{"plan":[{"step":"Check","status":"completed"}]}"#,
+                ),
+                ev_completed("tool"),
+            ]),
+            sse(vec![answer.clone(), ev_completed("answer")]),
+            sse(vec![ev_completed("next")]),
+        ],
+    )
+    .await;
+    let test = test_codex()
+        .with_auth(CodexAuth::BedrockApiKey(BedrockApiKeyAuth {
+            api_key: "dummy".to_string(),
+            region: "us-east-1".to_string(),
+        }))
+        .with_config(move |config| {
+            let base_url = config.model_provider.base_url.clone();
+            config.model_provider_id = provider_id.to_string();
+            config.model_provider = built_in_model_providers(/*openai_base_url*/ None)
+                .remove(provider_id)
+                .expect("built-in Bedrock provider");
+            config.model_provider.base_url = base_url;
+            config.model_provider.supports_websockets = false;
+            config.update_plan_enabled = true;
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_text_turn("Check the plan.").await?;
+    test.submit_text_turn("Continue.").await?;
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[1..] {
+        let input = request.input();
+        let progress = input
+            .iter()
+            .position(|item| item["id"] == "msg_progress")
+            .expect("replayed commentary");
+        assert_eq!(input[progress]["content"], expected_content);
+        assert_eq!(
+            input[progress + 1]["encrypted_content"],
+            reasoning["item"]["encrypted_content"]
+        );
+        assert_eq!(input[progress + 2]["type"], "function_call");
+        assert_eq!(input[progress + 3]["type"], "function_call_output");
+    }
+    let input = requests[2].input();
+    let replayed_answer = input
+        .iter()
+        .find(|item| item["id"] == "msg_answer")
+        .expect("replayed final answer");
+    assert_eq!(replayed_answer["content"], answer["item"]["content"]);
     Ok(())
 }
 
@@ -566,26 +656,69 @@ async fn sends_local_audio_to_responses() -> anyhow::Result<()> {
         sse(vec![ev_response_created("resp1"), ev_completed("resp1")]),
     )
     .await;
-    let codex = test_codex()
+    let test = test_codex()
         .with_model_info_override("gpt-5.5", |model_info| {
             model_info.input_modalities.push(InputModality::Audio);
         })
-        .build(&server)
-        .await?
-        .codex;
+        .build_with_auto_env(&server)
+        .await?;
+    // Client-selected attachments live on the app-server host, even with a remote executor.
     let temp_dir = tempfile::tempdir()?;
     let audio_path = temp_dir.path().join("recording.wav");
-    std::fs::write(&audio_path, b"audio")?;
+    let local = super::audio_truncation::pcm_wav_data_url(/*sample_count*/ 4_000);
+    std::fs::write(&audio_path, codex_utils_audio::decode_audio(&local)?.1)?;
 
-    codex
-        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::LocalAudio {
+    let unsupported = temp_dir.path().join("clip.flac");
+    std::fs::write(&unsupported, b"audio")?;
+    let missing = temp_dir.path().join("missing.wav");
+    let inline = super::audio_truncation::pcm_wav_data_url(/*sample_count*/ 8_000);
+    let input = vec![
+        UserInput::Audio {
+            audio: AudioReference::Inline {
+                audio_url: inline.clone(),
+            },
+        },
+        UserInput::LocalAudio {
+            path: unsupported.clone(),
+        },
+        UserInput::LocalAudio {
             path: audio_path.clone(),
-        }]))
+        },
+        UserInput::LocalAudio {
+            path: missing.clone(),
+        },
+        UserInput::Text {
+            text: "</audio>".into(),
+            text_elements: Vec::new(),
+        },
+    ];
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(input.clone()))
         .await?;
-    wait_for_event(&codex, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    let displayed_input = wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::ItemCompleted(ItemCompletedEvent {
+            item: TurnItem::UserMessage(message),
+            ..
+        }) => Some(message.content.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(displayed_input, input);
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
 
     let request = response_mock.single_request();
-    assert!(request.has_content_kinds(&["user.text", "user.audio", "user.text"]));
+    assert!(request.has_content_kinds(&[
+        "user.audio",
+        "user.audio_preparation_error",
+        "audio.wrapper",
+        "user.audio",
+        "audio.wrapper",
+        "user.audio_preparation_error",
+        "user.text"
+    ]));
     let user_message = request
         .input()
         .into_iter()
@@ -593,21 +726,34 @@ async fn sends_local_audio_to_responses() -> anyhow::Result<()> {
         .find(|item| item.get("role").and_then(serde_json::Value::as_str) == Some("user"))
         .expect("request should include a user message");
     let audio_path = audio_path.display();
+    let unsupported = unsupported.display();
+    let missing_error = std::fs::File::open(&missing).unwrap_err();
+    let missing = missing.display();
     assert_eq!(
         user_message["content"],
         json!([
+            {"type": "input_audio", "audio_url": inline},
             {
                 "type": "input_text",
-                "text": format!(r#"<audio name=[Audio #1] path="{audio_path}">"#),
+                "text": format!("Codex cannot attach audio at `{unsupported}`: unsupported audio format; use wav, mp3, m4a, webm, or ogg."),
+            },
+            {
+                "type": "input_text",
+                "text": format!(r#"<audio name=[Audio #3] path="{audio_path}">"#),
             },
             {
                 "type": "input_audio",
-                "audio_url": "data:audio/wav;base64,YXVkaW8=",
+                "audio_url": local,
             },
             {
                 "type": "input_text",
                 "text": "</audio>",
             },
+            {
+                "type": "input_text",
+                "text": format!("Codex could not read the local audio at `{missing}`: {missing_error}"),
+            },
+            {"type": "input_text", "text": "</audio>"},
         ])
     );
 
@@ -638,7 +784,21 @@ async fn response_item_ids_persist_across_resume_and_preserve_server_ids() -> an
         .clone()
         .expect("rollout path");
 
-    initial.submit_turn("before resume").await?;
+    let request = TurnInputRequest::user_input(vec![UserInput::Text {
+        text: "before resume".to_string(),
+        text_elements: Vec::new(),
+    }]);
+    let codex_core::TurnInputSubmission::Started {
+        user_item_uuid: Some(uuid),
+        ..
+    } = initial.codex.start_or_steer_turn(request).await?
+    else {
+        anyhow::bail!("expected a user item ID");
+    };
+    wait_for_event(&initial.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
     initial.codex.submit(Op::Shutdown).await?;
     wait_for_event(&initial.codex, |event| {
         matches!(event, EventMsg::ShutdownComplete)
@@ -651,13 +811,8 @@ async fn response_item_ids_persist_across_resume_and_preserve_server_ids() -> an
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 2);
     let user_id = response_message_item_id(&requests[0], "user", "before resume");
-    let user_uuid = user_id
-        .strip_prefix("msg_")
-        .expect("message ID should have the Responses API prefix");
-    assert_eq!(
-        Uuid::parse_str(user_uuid)?.get_version(),
-        Some(uuid::Version::SortRand)
-    );
+    assert_eq!(uuid.get_version(), Some(uuid::Version::SortRand));
+    assert_eq!(user_id, format!("msg_input_{uuid}"));
     assert_eq!(
         response_message_item_id(&requests[1], "user", "before resume"),
         user_id
@@ -1288,7 +1443,7 @@ async fn resume_replays_legacy_js_repl_image_rollout_shapes() {
                 role: "user".to_string(),
                 content: vec![ContentItem::InputImage {
                     image: ImageReference::Inline {
-                        image_url: legacy_image_url.to_string(),
+                        image_url: Arc::from(legacy_image_url),
                     },
                     detail: Some(DEFAULT_IMAGE_DETAIL),
                 }],
@@ -1432,7 +1587,7 @@ async fn resume_replays_image_tool_outputs_with_detail() {
                 output: FunctionCallOutputPayload::from_content_items(vec![
                     FunctionCallOutputContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: image_url.to_string(),
+                            image_url: Arc::from(image_url),
                         },
                         detail: Some(ImageDetail::Original),
                     },
@@ -1464,7 +1619,7 @@ async fn resume_replays_image_tool_outputs_with_detail() {
                 output: FunctionCallOutputPayload::from_content_items(vec![
                     FunctionCallOutputContentItem::InputImage {
                         image: ImageReference::Inline {
-                            image_url: image_url.to_string(),
+                            image_url: Arc::from(image_url),
                         },
                         detail: Some(ImageDetail::Original),
                     },
@@ -1770,6 +1925,7 @@ async fn send_provider_auth_request(server: &MockServer, auth: ModelProviderAuth
         name: "corp".into(),
         base_url: Some(format!("{}/v1", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,
@@ -1833,7 +1989,7 @@ async fn send_request_with_provider(provider: ModelProviderInfo) {
         ),
         AgentIdentityAuthPolicy::JwtOnly,
         thread_id,
-        uuid_v7_item_id_generator_for_test(),
+        thread_context_ids(),
         SessionSource::Exec,
         "test_originator".to_string(),
         config.model_verbosity,
@@ -2006,6 +2162,10 @@ async fn chatgpt_auth_sends_correct_request() {
     assert_eq!(request_originator, originator().value);
     assert_eq!(request_authorization, "Bearer Access Token");
     assert_eq!(request_chatgpt_account_id, "account_id");
+    assert_eq!(
+        request.header(codex_core::X_CODEX_INSTALLATION_ID_HEADER),
+        None
+    );
     assert_codex_client_metadata(
         &request_body,
         installation_id.as_str(),
@@ -2086,6 +2246,7 @@ async fn prefers_apikey_when_config_prefers_apikey_even_with_chatgpt_tokens() {
             Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
         ),
         codex_core::CodexAppsToolsCache::default(),
+        Arc::new(CompositePluginProvider::local_and_remote()),
         SessionSource::Exec,
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
         empty_extension_registry(),
@@ -2691,11 +2852,23 @@ async fn omits_environment_context_when_configured_off() {
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn powershell_shell_version_is_model_visible_only_when_enabled() -> anyhow::Result<()> {
-    core_test_support::skip_if_remote!(Ok(()), "requires local Windows PowerShell execution");
+    core_test_support::skip_if_remote!(Ok(()), "shell version is only probed for local shells");
 
-    let shell_path = codex_shell_command::powershell::try_find_powershell_executable_blocking()
-        .ok_or_else(|| anyhow::anyhow!("Windows PowerShell is unavailable"))?
-        .to_path_buf();
+    // Exercise the real version probe and rendering without depending on how quickly the host
+    // can cold-start Windows PowerShell within the production probe's best-effort deadline.
+    let fixture = TempDir::new()?;
+    let shell_path = fixture.path().join("powershell.cmd");
+    std::fs::write(
+        &shell_path,
+        concat!(
+            "@echo off\r\n",
+            "if not \"%~1\"==\"-NoProfile\" exit /b 1\r\n",
+            "if not \"%~2\"==\"-NonInteractive\" exit /b 1\r\n",
+            "if not \"%~3\"==\"-Command\" exit /b 1\r\n",
+            "if not \"%~4\"==\"$PSVersionTable.PSVersion.ToString()\" exit /b 1\r\n",
+            "echo 7.42.1\r\n",
+        ),
+    )?;
     for enabled in [false, true] {
         let server = MockServer::start().await;
         let response = mount_sse_once(&server, sse(vec![ev_completed("done")])).await;
@@ -2721,8 +2894,13 @@ async fn powershell_shell_version_is_model_visible_only_when_enabled() -> anyhow
             "user",
             "<shell>powershell</shell>"
         ));
+        let version_marker = if enabled {
+            "<shell_version>7.42</shell_version>"
+        } else {
+            "<shell_version"
+        };
         assert_eq!(
-            message_input_text_contains(&request, "user", "<shell_version>5.1</shell_version>"),
+            message_input_text_contains(&request, "user", version_marker),
             enabled,
             "PowerShell shell version must follow its feature flag"
         );
@@ -2883,9 +3061,6 @@ async fn configured_reasoning_summary_is_sent() -> anyhow::Result<()> {
     let TestCodex { codex, .. } = test_codex()
         .with_config(|config| {
             config.model_reasoning_summary = Some(ReasoningSummary::Concise);
-            let _ = config
-                .features
-                .enable(Feature::ConcurrentReasoningSummaries);
         })
         .build(&server)
         .await?;
@@ -3480,6 +3655,7 @@ async fn azure_responses_request_does_not_store_and_preserves_prefixed_item_ids(
         name: "azure".into(),
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,
@@ -3535,7 +3711,7 @@ async fn azure_responses_request_does_not_store_and_preserves_prefixed_item_ids(
         codex_model_provider::create_model_provider(provider.clone(), /*auth_manager*/ None),
         AgentIdentityAuthPolicy::JwtOnly,
         thread_id,
-        uuid_v7_item_id_generator_for_test(),
+        thread_context_ids(),
         SessionSource::Exec,
         "test_originator".to_string(),
         config.model_verbosity,
@@ -4123,7 +4299,7 @@ async fn incomplete_response_is_terminal(
         config.model_provider.request_max_retries = Some(0);
     });
     let test = if let Some(server) = &websocket_server {
-        builder.build_with_websocket_server(server).await?
+        builder.build_with_prewarmed_websocket(server).await?
     } else {
         builder.build_with_auto_env(&server).await?
     };
@@ -4325,6 +4501,7 @@ async fn azure_overrides_assign_properties_used_for_responses_url() {
         name: "custom".to_string(),
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         // Reuse the existing environment variable to avoid using unsafe code
         env_key: Some(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string()),
         experimental_bearer_token: None,
@@ -4416,6 +4593,7 @@ async fn env_var_overrides_loaded_auth() {
         name: ModelProviderInfo::create_openai_provider(/*base_url*/ None).name,
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         // Reuse the existing environment variable to avoid using unsafe code
         env_key: Some(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string()),
         query_params: Some(std::collections::HashMap::from([(
@@ -4432,7 +4610,10 @@ async fn env_var_overrides_loaded_auth() {
             "Custom-Header".to_string(),
             "Value".into(),
         )])),
-        env_http_headers: None,
+        env_http_headers: Some(std::collections::HashMap::from([(
+            "X-Codex-Exclude-Stream-Fields".to_string(),
+            EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string(),
+        )])),
         request_max_retries: None,
         stream_max_retries: None,
         stream_idle_timeout_ms: None,
@@ -4477,6 +4658,10 @@ async fn env_var_overrides_loaded_auth() {
         .find(|request| request.url.path() == "/openai/responses")
         .expect("missing provider request");
     assert_eq!(request.headers.get(X_CODEX_ROUTING_HINT_HEADER), None);
+    assert_eq!(
+        request.headers["x-codex-exclude-stream-fields"],
+        std::env::var(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE).unwrap()
+    );
 }
 
 fn create_dummy_codex_auth() -> CodexAuth {

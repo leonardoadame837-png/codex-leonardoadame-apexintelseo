@@ -2,6 +2,7 @@ use super::shared::v2_enum_from_core;
 use super::turn::CyberAccessProgram;
 use crate::JsonSchema;
 use crate::TS;
+use codex_protocol::openai_models::DaybreakAvailability as CoreDaybreakAvailability;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelAccessPrograms as CoreModelAccessPrograms;
 use codex_protocol::openai_models::ModelAvailabilityNux as CoreModelAvailabilityNux;
@@ -26,14 +27,36 @@ v2_enum_from_core!(
     }
 );
 
-v2_enum_from_core!(
-    /// Multi-agent runtime supported by a model.
-    pub enum MultiAgentVersion from CoreMultiAgentVersion {
-        Disabled,
-        V1,
-        V2
+/// Multi-agent runtime supported by a model.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum MultiAgentVersion {
+    Disabled,
+    V1,
+    V2,
+}
+
+impl From<CoreMultiAgentVersion> for MultiAgentVersion {
+    fn from(value: CoreMultiAgentVersion) -> Self {
+        match value {
+            CoreMultiAgentVersion::Disabled => Self::Disabled,
+            CoreMultiAgentVersion::V1 => Self::V1,
+            // V3 selects a different set of tools on the V2 runtime.
+            CoreMultiAgentVersion::V2 | CoreMultiAgentVersion::V3 => Self::V2,
+        }
     }
-);
+}
+
+impl MultiAgentVersion {
+    pub fn to_core(self) -> CoreMultiAgentVersion {
+        match self {
+            Self::Disabled => CoreMultiAgentVersion::Disabled,
+            Self::V1 => CoreMultiAgentVersion::V1,
+            Self::V2 => CoreMultiAgentVersion::V2,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -90,19 +113,37 @@ pub struct ModelServiceTier {
     pub description: String,
 }
 
-/// Caller-specific explicit access programs advertised by model discovery.
+v2_enum_from_core!(
+    /// Server-resolved Daybreak availability for this caller and model.
+    #[derive(Default)]
+    #[ts(rename_all = "camelCase")]
+    pub enum DaybreakAvailability from CoreDaybreakAvailability {
+        Available,
+        EnrollmentRequired,
+        UnavailableForModel,
+        #[default]
+        #[serde(other)]
+        Default
+    }
+);
+
+/// Caller-specific access programs and Daybreak availability from model discovery.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ModelAccessPrograms {
     /// Accepted explicit selections.
     pub cyber: Vec<CyberAccessProgram>,
+    /// Server-resolved Daybreak availability for this caller and model.
+    #[serde(default)]
+    pub daybreak_availability: DaybreakAvailability,
 }
 
 impl From<CoreModelAccessPrograms> for ModelAccessPrograms {
     fn from(value: CoreModelAccessPrograms) -> Self {
         Self {
             cyber: value.cyber.into_iter().map(Into::into).collect(),
+            daybreak_availability: value.daybreak_availability.into(),
         }
     }
 }
@@ -111,6 +152,8 @@ impl From<ModelAccessPrograms> for CoreModelAccessPrograms {
     fn from(value: ModelAccessPrograms) -> Self {
         Self {
             cyber: value.cyber.into_iter().map(Into::into).collect(),
+            daybreak_availability: value.daybreak_availability.to_core(),
+            has_unknown_cyber_programs: false,
         }
     }
 }
@@ -182,6 +225,15 @@ pub struct ModelListResponse {
     /// Opaque cursor to pass to the next call to continue after the last item.
     /// If None, there are no more items to return.
     pub next_cursor: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+/// The default provider or its model list changed. Repeat `model/list` with
+/// the same filters and no `cursor` to start from the first page.
+pub struct ModelListChangedNotification {
+    pub model_provider: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

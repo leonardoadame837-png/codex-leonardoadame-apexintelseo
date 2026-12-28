@@ -12,11 +12,12 @@ use chrono::DateTime;
 use codex_app_server_protocol::ThreadHistoryChangeSet;
 use codex_app_server_protocol::project_rollout_line;
 use codex_protocol::ThreadId;
-use codex_rollout::RolloutItem;
+use codex_protocol::protocol::EventMsg;
 use tracing::warn;
 
 use super::LocalThreadStore;
 use super::rollout_lineage::AncestorReads;
+use super::rollout_lineage::RolloutLineageSegment;
 use super::thread_history::ProjectedRolloutLine;
 use super::thread_history::RolloutProjectionStep;
 use crate::ThreadStoreError;
@@ -30,9 +31,46 @@ const SQLITE_PROJECTION_ANOMALY_METRIC: &str = "codex.thread_history.sqlite_proj
 const BATCH_SOURCE_BYTES: u64 = 1024 * 1024;
 const BATCH_STEPS: usize = 256;
 
+#[derive(Clone)]
 struct ProjectionRollout {
     path: PathBuf,
     reads: AncestorReads,
+}
+
+/// A checkpoint can cover just one committed batch or a fork's inherited prefix.
+pub(super) async fn materialize_missing(
+    store: &LocalThreadStore,
+    segment: &RolloutLineageSegment,
+) -> ThreadStoreResult<()> {
+    let id = segment.rollout_id;
+    let path = &segment.rollout_path;
+    if let Some(end) = segment.end {
+        // Require the recorded prefix on this copy. Never accept a shorter ancestor.
+        let reads =
+            AncestorReads::new(std::collections::HashMap::from([(path.clone(), (end, id))]));
+        return materialize_to_sqlite_with_reads(store, id, path, &reads).await;
+    }
+    if let Some(state) = super::thread_history::projection_state(store, id).await? {
+        // A live writer publishes its own pending edits. Cold reads must catch
+        // up even when the previous replay stopped after a committed batch.
+        if store.live_recorders.lock().await.contains_key(&id) {
+            return Ok(());
+        }
+        if let Ok(file) = tokio::fs::metadata(codex_rollout::plain_rollout_path(path)).await
+            && state.next_byte_offset == file.len()
+        {
+            return Ok(());
+        }
+    } else if !codex_rollout::read_rollout_lines(path, |lines| {
+        Ok(lines.nth(1).transpose()?.is_some())
+    })
+    .await
+    .map_err(thread_store_io_error)?
+    {
+        // A newly reverted rollout may have only a replaceable header.
+        return Ok(());
+    }
+    materialize_to_sqlite(store, id, path).await
 }
 
 pub(super) async fn materialize_to_sqlite(
@@ -51,14 +89,50 @@ pub(super) async fn materialize_to_sqlite_with_reads(
     rollout_path: &Path,
     reads: &AncestorReads,
 ) -> ThreadStoreResult<()> {
+    materialize_projection(
+        store,
+        thread_id,
+        ProjectionRollout {
+            path: rollout_path.to_owned(),
+            reads: reads.clone(),
+        },
+        /*flushed_len*/ None,
+    )
+    .await
+}
+
+pub(super) async fn materialize_durable_suffix(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    rollout_path: &Path,
+    flushed_len: Option<u64>,
+) -> ThreadStoreResult<()> {
+    materialize_projection(
+        store,
+        thread_id,
+        ProjectionRollout {
+            path: rollout_path.to_owned(),
+            reads: AncestorReads::default(),
+        },
+        flushed_len,
+    )
+    .await
+}
+
+async fn materialize_projection(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    rollout: ProjectionRollout,
+    flushed_len: Option<u64>,
+) -> ThreadStoreResult<()> {
     if store.state_db.is_none() {
         return Ok(());
     }
-    let rollout = ProjectionRollout {
-        path: rollout_path.to_owned(),
-        reads: reads.clone(),
-    };
-    let result = materialize_to_sqlite_with_state_db(store, thread_id, rollout).await;
+    let result = store
+        .with_history_recovery(|| {
+            materialize_to_sqlite_with_state_db(store, thread_id, rollout.clone(), flushed_len)
+        })
+        .await;
     record_projection_outcome(&result);
     result
 }
@@ -67,11 +141,15 @@ async fn materialize_to_sqlite_with_state_db(
     store: &LocalThreadStore,
     thread_id: ThreadId,
     rollout: ProjectionRollout,
+    flushed_len: Option<u64>,
 ) -> ThreadStoreResult<()> {
     let projection_state = super::thread_history::projection_state(store, thread_id).await?;
     let start_offset = projection_state
         .as_ref()
         .map_or(0, |state| state.next_byte_offset);
+    if start_offset > 0 && Some(start_offset) == flushed_len {
+        return Ok(());
+    }
     if rollout
         .reads
         .cutoff(&rollout.path)
@@ -282,12 +360,16 @@ fn read_projection_batches(
         } else {
             project_rollout_line(&line)
         };
+        let realtime_item = if is_inherited_subagent_history {
+            None
+        } else {
+            line.item.realtime_item().map(std::borrow::Cow::into_owned)
+        };
         let fallback_created_at_ms = if changes
             .changed_items
             .iter()
             .any(|change| change.item.started_at_ms.is_none())
-            || (!is_inherited_subagent_history
-                && matches!(&line.item, RolloutItem::RealtimeItem(_)))
+            || realtime_item.is_some()
         {
             match DateTime::parse_from_rfc3339(line.timestamp.as_str()) {
                 Ok(timestamp) => Some(timestamp.timestamp_millis()),
@@ -351,12 +433,11 @@ fn read_projection_batches(
                 ordinal,
                 start_byte_offset: line_start_offset,
                 end_byte_offset: line_end_offset,
+                verifiable: !is_inherited_subagent_history
+                    && !matches!(line.item.event_msg(), Some(EventMsg::ThreadRolledBack(_))),
                 fallback_created_at_ms,
                 changes,
-                realtime_item: match line.item {
-                    RolloutItem::RealtimeItem(item) if !is_inherited_subagent_history => Some(item),
-                    _ => None,
-                },
+                realtime_item,
             },
         )));
         next_ordinal = next_line_ordinal;

@@ -27,7 +27,7 @@ async fn consumer_roots_include_paginated_archived_descendants_and_keep_missing_
 
         let server = MockServer::start().await;
         let (home, live) = live(&server, "plus").await;
-        let home_path = home.path().to_path_buf();
+        let login = home.status.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let websocket_url = format!("ws://{}", listener.local_addr().unwrap());
         let rpc = tokio::spawn(async move {
@@ -49,8 +49,11 @@ async fn consumer_roots_include_paginated_archived_descendants_and_keep_missing_
                         }
                         let params = &request["params"];
                         assert_eq!(params["modelProviders"], json!([]));
-                        assert_ne!(params["useStateDbOnly"], json!(true));
                         let ancestor = params["ancestorThreadId"].as_str();
+                        assert_eq!(
+                            params["useStateDbOnly"].as_bool().unwrap_or_default(),
+                            ancestor.is_none()
+                        );
                         let archived = params["archived"] == true;
                         let cursor = params["cursor"].as_str();
                         let ids = match (ancestor, archived, cursor) {
@@ -112,7 +115,7 @@ async fn consumer_roots_include_paginated_archived_descendants_and_keep_missing_
             if unsupported { expected["threads"].as_array_mut().unwrap().retain(|thread| thread["thread_id"] == "missing"); }
             assert_eq!(body, expected);
             if switch_account {
-                super::super::client::tests::sign_in(&home_path, "account-b", "user-b", "plus");
+                super::super::client::tests::sign_in(&login, "account-b", "user-b", "plus");
             }
             let mut response=json!({"data_as_of":null,"threads":[]});
             if !unsupported { response["threads"] = json!([{ "thread_id":"root", "data_status":"partial", "usage_source":"included_plan", "weekly_limit_percent":125, "five_hour_limit_percent":null, "balance_usage_credits":null, "groups":[] }]); }

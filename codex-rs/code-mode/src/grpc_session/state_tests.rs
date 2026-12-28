@@ -3,6 +3,7 @@ use codex_code_mode_protocol::NoopCodeModeSessionDelegate;
 use codex_code_mode_protocol::grpc;
 use codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_CALLS;
 use pretty_assertions::assert_eq;
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -16,6 +17,7 @@ fn request(execution_id: &str) -> grpc::ExecuteRequest {
         execution_id: execution_id.to_string(),
         tool_call_id: "call".to_string(),
         source: String::new(),
+        namespace_instructions: HashMap::new(),
         enabled_tools: vec![grpc::ToolDefinition {
             name: "tool".to_string(),
             tool_name: Some(grpc::ToolName {
@@ -24,6 +26,7 @@ fn request(execution_id: &str) -> grpc::ExecuteRequest {
             }),
             description: String::new(),
             kind: grpc::ToolKind::Function as i32,
+            signature: None,
             input_schema_json: None,
             output_schema_json: None,
         }],
@@ -77,13 +80,13 @@ fn callbacks_use_their_execution_delegate_before_cell_admission() {
     for (index, delegate) in delegates.iter().enumerate() {
         let mut call = tool_call(&index.to_string(), index as u128 + 1);
         call.cell_id = format!("cell-{index}");
-        let CallbackAdmission::Active(_, actual) = state.admit_invocation(&call).unwrap() else {
+        let CallbackAdmission::Active(_, actual, _) = state.admit_invocation(&call).unwrap() else {
             panic!("callback should be admitted before the execute response");
         };
         assert!(Arc::ptr_eq(&actual, delegate));
         let mut notice = notification(&index.to_string(), index as u128 + 1);
         notice.cell_id = call.cell_id;
-        let CallbackAdmission::Active(_, actual) = state.admit_notification(&notice).unwrap()
+        let CallbackAdmission::Active(_, actual, _) = state.admit_notification(&notice).unwrap()
         else {
             panic!("notification should be admitted before the execute response");
         };
@@ -104,10 +107,10 @@ fn cell_closure_drains_notifications_and_cancels_tool_callbacks() {
     let first = state
         .admit_invocation(&tool_call("execution", /*invocation_id*/ 1))
         .expect("accept early invocation");
-    let CallbackAdmission::Active(first_cancellation, _) = first else {
+    let CallbackAdmission::Active(first_cancellation, ..) = first else {
         panic!("first callback was not admitted");
     };
-    let CallbackAdmission::Active(notification_cancellation, _) = state
+    let CallbackAdmission::Active(notification_cancellation, ..) = state
         .admit_notification(&notification("execution", /*notification_id*/ 1))
         .expect("admit notification")
     else {
@@ -261,7 +264,7 @@ fn abandonment_revokes_callbacks_and_ignores_late_events() {
     state
         .begin_execution(&request("execution"), Arc::new(NoopCodeModeSessionDelegate))
         .expect("register execution");
-    let CallbackAdmission::Active(invocation, _) = state
+    let CallbackAdmission::Active(invocation, ..) = state
         .admit_invocation(&tool_call("execution", /*invocation_id*/ 1))
         .expect("admit callback before execution starts")
     else {
@@ -306,7 +309,7 @@ fn invocation_cancellation_revokes_delegate_and_late_completion() {
         .mark_execution_ready("execution")
         .expect("claim execution");
     let invocation = tool_call("execution", /*invocation_id*/ 1);
-    let CallbackAdmission::Active(cancellation, _) = state
+    let CallbackAdmission::Active(cancellation, ..) = state
         .admit_invocation(&invocation)
         .expect("accept invocation")
     else {
@@ -392,7 +395,7 @@ fn tool_callbacks_must_match_the_executions_enabled_tools() {
     });
     assert!(matches!(
         state.admit_invocation(&explicit_default_namespace),
-        Ok(CallbackAdmission::Active(_, _))
+        Ok(CallbackAdmission::Active(..))
     ));
     assert_eq!(state.require_open(), Ok(()));
 }
@@ -400,14 +403,21 @@ fn tool_callbacks_must_match_the_executions_enabled_tools() {
 #[test]
 fn execution_call_ids_must_be_bounded() {
     let mut state = SessionState::default();
+    let mut empty = request("execution");
+    empty.tool_call_id.clear();
+    assert_eq!(
+        state.begin_execution(&empty, Arc::new(NoopCodeModeSessionDelegate)),
+        Err("gRPC code-mode host returned an empty tool call ID".to_string())
+    );
+
     let mut oversized = request("execution");
-    oversized.tool_call_id = "x".repeat(grpc::MAX_IDENTIFIER_BYTES + 1);
+    oversized.tool_call_id = "x".repeat(grpc::MAX_TOOL_CALL_ID_BYTES + 1);
 
     assert_eq!(
         state.begin_execution(&oversized, Arc::new(NoopCodeModeSessionDelegate)),
         Err(format!(
             "gRPC code-mode host returned tool call ID exceeding {} bytes",
-            grpc::MAX_IDENTIFIER_BYTES
+            grpc::MAX_TOOL_CALL_ID_BYTES
         ))
     );
     assert!(state.remove_execution("execution").is_none());
@@ -421,12 +431,12 @@ fn notification_call_ids_must_match_their_execution() {
         .expect("register execution");
 
     let mut oversized = notification("execution", /*notification_id*/ 1);
-    oversized.call_id = "x".repeat(grpc::MAX_IDENTIFIER_BYTES + 1);
+    oversized.call_id = "x".repeat(grpc::MAX_TOOL_CALL_ID_BYTES + 1);
     assert_eq!(
         state.admit_notification(&oversized).err(),
         Some(format!(
             "gRPC code-mode host returned notification call ID exceeding {} bytes",
-            grpc::MAX_IDENTIFIER_BYTES
+            grpc::MAX_TOOL_CALL_ID_BYTES
         ))
     );
 
@@ -438,7 +448,7 @@ fn notification_call_ids_must_match_their_execution() {
     );
     assert!(matches!(
         state.admit_notification(&notification("execution", /*notification_id*/ 3)),
-        Ok(CallbackAdmission::Active(_, _))
+        Ok(CallbackAdmission::Active(..))
     ));
 }
 
@@ -491,7 +501,7 @@ fn notifications_and_tools_share_the_pending_delegate_limit() {
     for index in 0..MAX_PENDING_DELEGATE_CALLS {
         assert!(matches!(
             state.admit_notification(&notification("execution", index as u128 + 1)),
-            Ok(CallbackAdmission::Active(_, _))
+            Ok(CallbackAdmission::Active(..))
         ));
     }
 
@@ -509,7 +519,7 @@ fn notifications_and_tools_share_the_pending_delegate_limit() {
     assert!(state.finish_notification("execution").is_none());
     assert!(matches!(
         state.admit_invocation(&tool_call("execution", /*invocation_id*/ 2)),
-        Ok(CallbackAdmission::Active(_, _))
+        Ok(CallbackAdmission::Active(..))
     ));
 }
 
@@ -519,7 +529,7 @@ fn terminated_cells_cancel_pending_notifications() {
     state
         .begin_execution(&request("execution"), Arc::new(NoopCodeModeSessionDelegate))
         .expect("register execution");
-    let CallbackAdmission::Active(cancellation, _) = state
+    let CallbackAdmission::Active(cancellation, ..) = state
         .admit_notification(&notification("execution", /*notification_id*/ 1))
         .expect("admit notification")
     else {
@@ -541,13 +551,13 @@ fn disconnect_revokes_callbacks_and_returns_each_live_cell_once() {
     state
         .admit_execution("execution", "cell")
         .expect("admit execution");
-    let CallbackAdmission::Active(cancellation, _) = state
+    let CallbackAdmission::Active(cancellation, ..) = state
         .admit_invocation(&tool_call("execution", /*invocation_id*/ 1))
         .expect("accept invocation")
     else {
         panic!("invocation was not admitted");
     };
-    let CallbackAdmission::Active(notification_cancellation, _) = state
+    let CallbackAdmission::Active(notification_cancellation, ..) = state
         .admit_notification(&notification("execution", /*notification_id*/ 1))
         .expect("admit notification")
     else {

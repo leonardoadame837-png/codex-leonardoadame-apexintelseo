@@ -6,10 +6,10 @@ pub use display::AnswerAnnotation;
 pub use display::AnswerReplacement;
 pub use display::BlockReason;
 pub use display::HelplineSubject;
+pub use display::PromptWellbeingResult;
 pub use display::TrustedContacts;
 
 use crate::AgentPath;
-use crate::ItemIdGenerator;
 use crate::ThreadId;
 use crate::dynamic_tools::DynamicToolCallOutputContentItem;
 use crate::mcp::CallToolResult;
@@ -41,6 +41,7 @@ use crate::user_input::TextElement;
 use crate::user_input::UserInput;
 use codex_extension_items::ExtensionItem;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use quick_xml::de::from_str as from_xml_str;
 use quick_xml::se::to_string as to_xml_string;
@@ -49,7 +50,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use ts_rs::TS;
 
@@ -100,6 +101,25 @@ pub struct UserMessageItem {
     pub content: Vec<UserInput>,
 }
 
+/// How the sender classifies a tool output for display. This grants no authority.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase", export_to = "v2/")]
+pub enum FunctionCallOutputKind {
+    ToolResult,
+    Delegation,
+    Automation,
+}
+
+impl FunctionCallOutputKind {
+    pub fn is_prompt(self) -> bool {
+        match self {
+            Self::ToolResult => false,
+            Self::Delegation | Self::Automation => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
 pub struct FunctionCallOutputItem {
     pub id: String,
@@ -107,6 +127,14 @@ pub struct FunctionCallOutputItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub namespace: Option<String>,
+    /// Absent on older items whose senders did not classify the output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub kind: Option<FunctionCallOutputKind>,
+    /// Set by Core when this delivery joined a turn that was already running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<_>", optional)]
+    pub is_steer: bool,
     pub output: FunctionCallOutputBody,
 }
 
@@ -164,10 +192,53 @@ pub struct AsyncUserInputQuestion {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, TS, JsonSchema)]
 #[serde(from = "display::StoredModeration")]
 pub struct AgentMessageModeration {
+    #[serde(
+        rename = "promptWellbeingResults",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub prompt_wellbeing_results: Option<Vec<PromptWellbeingResult>>,
     pub moderated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub display: Option<AgentMessageDisplay>,
+}
+
+/// Environment selected for resolving file links when an assistant message was written.
+/// These paths describe the originating computer and confer no access to its files.
+#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase", export_to = "v2/")]
+pub struct MessageFileEnvironment {
+    pub environment_id: String,
+    /// Working directory of the originating step, used to resolve relative links.
+    /// Earlier messages may contain only workspace roots.
+    #[serde(default)]
+    pub cwd: Option<LegacyAppPathString>,
+    /// Absolute workspace roots in the originating computer's native path format.
+    pub workspace_roots: Vec<LegacyAppPathString>,
+}
+
+/// A format that needs processing before clients can display the model's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessageFormat {
+    IntelligentUi,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Display outputs stored alongside the original assistant message in the rollout.
+/// Either output can succeed independently. Neither is part of the model input.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderedAgentMessage {
+    /// Renderers that can provide a Markdown fallback should store it here.
+    /// Search, copy, and text-only clients can then use it without decoding
+    /// the renderer's payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
@@ -198,6 +269,29 @@ pub struct AgentMessageItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub questions: Option<Vec<AsyncUserInputQuestion>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file_environment: Option<MessageFileEnvironment>,
+    #[serde(skip)]
+    #[ts(skip)]
+    #[schemars(skip)]
+    pub content_format: Option<AgentMessageFormat>,
+    #[serde(skip)]
+    #[ts(skip)]
+    #[schemars(skip)]
+    pub rendering: Option<std::sync::Arc<RenderedAgentMessage>>,
+}
+
+impl AgentMessageItem {
+    /// Original text, including any control markup used by the host.
+    pub fn source_text(&self) -> String {
+        self.content
+            .iter()
+            .map(|part| match part {
+                AgentMessageContent::Text { text } => text.as_str(),
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
@@ -278,6 +372,11 @@ pub struct CommandExecutionItem {
     #[schemars(skip)]
     #[ts(skip)]
     pub sandbox_type: Option<crate::sandbox::SandboxType>,
+    /// Provisioned environment at launch. Used only for live command analytics.
+    #[serde(skip)]
+    #[schemars(skip)]
+    #[ts(skip)]
+    pub executor_environment_id: Option<String>,
     #[serde(skip)]
     #[schemars(skip)]
     #[ts(skip)]
@@ -423,6 +522,9 @@ pub struct ImageViewItem {
     /// This core protocol type is not exposed directly in the app-server API.
     /// App-server converts the path to `LegacyAppPathString` at its boundary.
     pub path: PathUri,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
@@ -432,7 +534,7 @@ pub struct ImageGenerationItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub revised_prompt: Option<String>,
-    pub result: String,
+    pub result: Arc<str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub saved_path: Option<AbsolutePathBuf>,
@@ -441,7 +543,11 @@ pub struct ImageGenerationItem {
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
 pub struct FileChangeItem {
     pub id: String,
-    pub changes: HashMap<PathBuf, FileChange>,
+    pub changes: HashMap<String, FileChange>,
+    /// The patch's selected environment and cwd, captured when the tool runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_cwd: Option<codex_utils_path_uri::RegisteredPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub status: Option<PatchApplyStatus>,
@@ -486,6 +592,8 @@ pub struct McpToolCallItem {
     #[ts(optional)]
     pub environment_id: Option<String>,
     pub tool: String,
+    /// When restoring model context, this may be null or contain only the
+    /// requested `link_id` used to check the widget account.
     pub arguments: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -609,7 +717,7 @@ impl UserMessageItem {
         out
     }
 
-    pub fn image_urls(&self) -> Vec<String> {
+    pub fn image_urls(&self) -> Vec<Arc<str>> {
         self.content
             .iter()
             .filter_map(|c| match c {
@@ -753,10 +861,7 @@ impl HookPromptFragment {
     }
 }
 
-pub fn build_hook_prompt_message(
-    fragments: &[HookPromptFragment],
-    item_id_generator: &ItemIdGenerator,
-) -> Option<ResponseItem> {
+pub fn build_hook_prompt_message(fragments: &[HookPromptFragment]) -> Option<ResponseItem> {
     let mut content = Vec::new();
     let mut metadata = Vec::new();
     for fragment in fragments {
@@ -773,7 +878,7 @@ pub fn build_hook_prompt_message(
     Some(ResponseItem::Message {
         status: None,
         encrypted_content: None,
-        id: Some(item_id_generator("msg")),
+        id: None,
         role: "user".to_string(),
         content,
         phase: None,
@@ -949,14 +1054,11 @@ mod tests {
             HookPromptFragment::from_single_hook("Retry with care & joy.", "hook-run-1"),
             HookPromptFragment::from_single_hook("Then summarize cleanly.", "hook-run-2"),
         ];
-        let message =
-            build_hook_prompt_message(&original, &crate::uuid_v7_item_id_generator_for_test())
-                .expect("hook prompt");
+        let message = build_hook_prompt_message(&original).expect("hook prompt");
 
-        let ResponseItem::Message { id, content, .. } = message else {
+        let ResponseItem::Message { content, .. } = message else {
             panic!("expected hook prompt message");
         };
-        assert!(id.is_some_and(|id| id.starts_with("msg_")));
 
         let parsed = parse_hook_prompt_message(/*id*/ None, &content).expect("parsed hook prompt");
         assert_eq!(parsed.fragments, original);

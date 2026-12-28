@@ -58,8 +58,25 @@ async fn namespaces_for(
 
     skill_paths
         .iter()
-        .map(|path| resolver.for_skill(&root, path).qualify("skill"))
+        .map(|path| resolver.for_skill(&root, path).qualify("skill").unwrap())
         .collect()
+}
+
+#[tokio::test]
+async fn uses_manifest_name_from_each_discoverable_path() {
+    for directory in [".codex-plugin", ".claude-plugin", ".cursor-plugin"] {
+        let root = TempDir::new().expect("root temp dir");
+        let manifest_dir = root.path().join(directory);
+        fs::create_dir(&manifest_dir).expect("create manifest directory");
+        fs::write(manifest_dir.join("plugin.json"), r#"{"name":"sample"}"#)
+            .expect("write manifest");
+        let skill = write_skill(root.path(), "skills/search");
+
+        let namespaces =
+            namespaces_for(root.path(), &[skill], HashSet::new(), HashSet::new()).await;
+
+        assert_eq!(namespaces, vec!["sample:skill"], "{directory}");
+    }
 }
 
 #[tokio::test]

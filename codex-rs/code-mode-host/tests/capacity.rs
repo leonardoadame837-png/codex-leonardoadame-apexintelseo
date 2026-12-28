@@ -1,5 +1,6 @@
 //! Shared-host capacity, callback completion, and unrelated-session progress.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use codex_code_mode::CellId;
@@ -7,16 +8,17 @@ use codex_code_mode::CodeModeNestedToolCall;
 use codex_code_mode::CodeModeSessionDelegate;
 use codex_code_mode::CodeModeSessionProvider;
 use codex_code_mode::CodeModeToolKind;
+use codex_code_mode::CodeModeToolResult;
 use codex_code_mode::ExecuteRequest;
 use codex_code_mode::FunctionCallOutputContentItem;
 use codex_code_mode::GrpcCodeModeSessionProvider;
 use codex_code_mode::NotificationFuture;
-use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
 use codex_code_mode::RuntimeResponse;
 use codex_code_mode::ToolDefinition;
 use codex_code_mode::ToolInvocationFuture;
 use codex_code_mode::WaitOutcome;
 use codex_code_mode::WaitRequest;
+use codex_core::ProcessOwnedGrpcCodeModeSessionProvider;
 use codex_protocol::ToolName;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -42,7 +44,7 @@ impl CodeModeSessionDelegate for BlockingDelegate {
             tokio::select! {
                 permit = self.release.acquire() => {
                     permit.map_err(|error| error.to_string())?.forget();
-                    Ok(json!("done"))
+                    Ok(CodeModeToolResult::from(json!("done")))
                 }
                 _ = cancellation.cancelled() => Err("cancelled".to_string()),
             }
@@ -86,11 +88,13 @@ async fn assert_shared_capacity(
         let session = &sessions[index % sessions.len()];
         let request = ExecuteRequest {
             tool_call_id: format!("capacity-{index}"),
+            namespace_instructions: HashMap::new(),
             enabled_tools: vec![ToolDefinition {
                 name: "block".to_string(),
                 tool_name: ToolName::plain("block"),
                 description: String::new(),
                 kind: CodeModeToolKind::Function,
+                signature: None,
                 input_schema: None,
                 input_schema_max_bytes: None,
                 output_schema: None,
@@ -125,6 +129,7 @@ async fn assert_shared_capacity(
         .execute(
             ExecuteRequest {
                 tool_call_id: "unrelated-probe".to_string(),
+                namespace_instructions: HashMap::new(),
                 enabled_tools: Vec::new(),
                 source: "text('ready');".to_string(),
                 yield_time_ms: Some(60_000),
@@ -187,7 +192,7 @@ async fn assert_shared_capacity(
 
 #[tokio::test]
 async fn stdio_shared_sessions_complete_thousands_of_callbacks() {
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").expect("host binary"),
     );
     assert_shared_capacity(&provider, /*cells*/ 256, /*calls_per_cell*/ 16).await;

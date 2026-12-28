@@ -13,16 +13,13 @@ pub(super) fn before_warning(mut area: Rect, warning: Option<Rect>) -> Rect {
 }
 
 impl ChatComposer {
-    pub(crate) fn warning_notice_contains(&self, position: ratatui::layout::Position) -> bool {
-        self.footer
-            .warning_notice_area
-            .get()
-            .is_some_and(|area| area.contains(position))
+    pub(crate) fn warning_notice_area(&self) -> Option<Rect> {
+        self.footer.warning_notice_area.get()
     }
 
     pub(super) fn show_warning_notice(&self, options: ComposerRenderOptions<'_>) -> bool {
         options.warning_count > 0
-            && !options.footer.is_some_and(|footer| footer.is_interactive)
+            && !options.footer.is_some_and(TranscriptFooter::is_interactive)
             && matches!(self.popups.active, ActivePopup::None)
             && self.footer_mode().shows_passive_line(self.is_task_running)
             && self.footer.hint_override.is_none()

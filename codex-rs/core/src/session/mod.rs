@@ -4,6 +4,7 @@ use crate::McpRefreshReason;
 use crate::PromptCacheKey;
 use crate::WithTurnExtensionData;
 use crate::runtime_auth::RuntimeAuthSlot;
+use crate::state::ActiveTurn;
 use codex_login::AuthOwner;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -12,6 +13,7 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -35,13 +37,14 @@ use crate::context::ModelSwitchInstructions;
 use crate::context::MultiAgentRoleInstructions;
 use crate::context::NetworkRuleSaved;
 use crate::context::RecommendedPluginsInstructions;
+use crate::context::TokenBudgetContext;
 use crate::context::world_state::Placement;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context::world_state::WorldStateUpdate;
-use crate::context::world_state::WorldStateUpdateContent;
 use crate::context::world_state::split_prefix_updates;
 use crate::current_time::TimeProvider;
+use crate::environment_selection::EnvironmentStatusMode;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::exec_policy::BANNED_PREFIX_SUGGESTIONS;
 use crate::exec_policy::ExecPolicyManager;
@@ -68,6 +71,7 @@ use chrono::Utc;
 use codex_analytics::AnalyticsEventsClient;
 use codex_analytics::ImagePreparationFact;
 use codex_analytics::ImagePreparationMetadata;
+use codex_analytics::IncompleteReason;
 use codex_analytics::SubAgentThreadStartedInput;
 use codex_analytics::ThreadInitializationMode;
 use codex_analytics::TurnCodexErrorFact;
@@ -76,9 +80,10 @@ use codex_attachment_store::AttachmentStore;
 use codex_attachment_store::InlineAttachmentStore;
 use codex_connectors::connector_runtime_context_key;
 use codex_context_fragments::RenderedFragment;
-use codex_exec_server::Environment;
+use codex_environment_id::EnvironmentNames;
 use codex_exec_server::EnvironmentManager;
 use codex_execpolicy::prefix_rule_migration;
+use codex_extension_api::AgentMessageRenderer;
 use codex_extension_api::ConversationHistorySnapshot;
 use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::PromptSlot;
@@ -88,6 +93,7 @@ use codex_features::Feature;
 use codex_features::Features;
 use codex_features::unstable_features_warning_event;
 use codex_history::HistoryInitialization;
+use codex_history::RolloutEventMetadata;
 use codex_history::RolloutItem;
 use codex_hooks::Hooks;
 use codex_hooks::HooksConfig;
@@ -125,9 +131,10 @@ use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::WebSearchMode;
-use codex_protocol::dynamic_tools::DynamicToolResponse;
+use codex_protocol::dynamic_tools::DynamicToolCallResult;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::items::EnteredReviewModeItem;
+use codex_protocol::items::MessageFileEnvironment;
 use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
@@ -145,6 +152,7 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::SandboxEnforcement;
 use codex_protocol::openai_models::CatalogModel;
 use codex_protocol::openai_models::ModelInfo;
+use codex_protocol::openai_models::ModelMessages;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSandboxPolicyContext;
@@ -160,6 +168,7 @@ use codex_protocol::protocol::PrivateSessionEvent;
 use codex_protocol::protocol::PrivateSessionEventPayload;
 use codex_protocol::protocol::RawResponseItemEvent;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SpawnServiceTierOverride;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsAppliedEvent;
@@ -180,15 +189,18 @@ use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_rmcp_client::ElicitationResponse;
-use codex_rollout::should_persist_response_item;
 use codex_rollout::state_db;
+use codex_rollout_trace::CompactionTraceContext;
 use codex_rollout_trace::ThreadStartedTraceMetadata;
 use codex_rollout_trace::ThreadTraceContext;
 use codex_sandboxing::SandboxType;
+use codex_sandboxing::managed_proxy_routing_for_windows_sandbox;
 use codex_sandboxing::policy_transforms::intersect_permission_profiles_with_context;
 use codex_shell_command::parse_command::parse_command;
+use codex_state::SessionModelIdMapping;
 use codex_terminal_detection::user_agent;
 use codex_thread_store::CreateThreadParams;
+use codex_thread_store::InheritedHistoryVisibility;
 use codex_thread_store::LiveThread;
 use codex_thread_store::LiveThreadInitGuard;
 use codex_thread_store::LocalThreadStore;
@@ -196,6 +208,7 @@ use codex_thread_store::PersistContext;
 use codex_thread_store::ReadThreadParams;
 use codex_thread_store::ResumeThreadParams;
 use codex_thread_store::ThreadStore;
+use codex_thread_store::ThreadStoreCreatePreparation;
 use codex_thread_store::ThreadStoreResumePreparation;
 use codex_utils_audio::prepare_response_items as prepare_audio_response_items;
 use codex_utils_git_discovery::GitRootDiscovery;
@@ -234,6 +247,7 @@ use crate::config::StartedNetworkProxy;
 use crate::config::resolve_web_search_mode_for_turn;
 use crate::context_manager::ContextManager;
 use crate::context_manager::HistoryReplacement;
+use crate::context_manager::rejected_audio::RejectedAudioFileIds;
 use crate::thread_rollout_truncation::initial_history_has_prior_user_turns;
 use codex_config::CONFIG_TOML_FILE;
 use codex_config::ConfigLayerSource;
@@ -247,6 +261,7 @@ use codex_protocol::error::Result as CodexResult;
 use codex_protocol::exec_output::StreamOutput;
 
 pub(crate) mod async_compaction;
+mod audio_transcript_capture;
 pub(crate) mod file_audio;
 pub(crate) use file_audio::FileAudioDurations;
 
@@ -257,32 +272,47 @@ mod config_refresh;
 pub(crate) mod context_window;
 mod daemon_recovery;
 mod environment;
+mod environment_attach;
+mod executor_discovery;
+pub(crate) use executor_discovery::ExecutorDiscoveryPrewarm;
+pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
 mod extension_interruption;
 pub(crate) mod extension_metrics;
 mod guardian_checkpoint;
 mod handlers;
 pub(crate) mod inject;
 mod reasoning_effort;
-mod submission;
+pub(crate) mod submission;
 pub(crate) use reasoning_effort::RequestEffortUsage;
 pub(crate) use submission::Submission;
+use submission::SubmissionOp;
 mod cloud_plugins;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the sampling loop lands separately")
+)]
+pub(crate) mod cyber_fallback;
+mod input_origin;
 mod input_queue;
 mod mcp;
 mod mcp_prewarm;
 mod mcp_refresh;
 mod mcp_runtime;
 mod model_catalog_settings;
-mod model_ids;
+mod model_id_mapping;
 pub(crate) mod multi_agents;
 mod plugin_selection;
+pub(crate) mod prompts;
+mod realtime_handoff;
 mod realtime_history;
 mod retained_context;
 mod review;
 mod rollout_budget;
 mod rollout_reconstruction;
 mod sampling_interrupt;
+mod worker_stop;
 pub(crate) use sampling_interrupt::SamplingInterrupt;
+pub(crate) mod command_approval;
 #[allow(clippy::module_inception)]
 pub(crate) mod session;
 pub(crate) mod startup_prewarm;
@@ -295,30 +325,42 @@ mod token_budget;
 pub(crate) mod turn;
 pub(crate) mod turn_context;
 mod turn_input;
+pub(crate) mod turn_recording;
 mod turn_suspension;
 mod world_state;
 use self::code_mode_warning::unsupported_code_mode_warning;
 use self::compaction_replacement::CompactedHistoryReplacement;
 pub(crate) use self::compaction_replacement::PrefixCompactionInstallation;
 pub(crate) use self::environment::ThreadEnvironmentDefaults;
+use self::handlers::StandaloneCompaction;
 #[cfg(test)]
 use self::handlers::submission_dispatch_span;
 use self::handlers::submission_loop;
+pub(crate) use self::input_origin::InputOrigin;
 pub(crate) use self::input_queue::InputQueueActivity;
+pub(crate) use self::input_queue::InputQueueEntry;
+pub(crate) use self::input_queue::SubmittedAdditionalContext;
 pub(crate) use self::input_queue::TurnInput;
 pub(crate) use self::input_queue::TurnInputQueue;
 pub(crate) use self::input_queue::UserInputMetadata;
+use self::retained_context::AcceptedUserInputResponse;
+use self::retained_context::PendingUserInput;
 use self::review::spawn_review_thread;
 use self::session::AppServerClientMetadata;
 use self::session::Session;
 use self::session::SessionConfiguration;
 use self::session::SessionSettingsCommit;
 pub(crate) use self::session::SessionSettingsUpdate;
+pub(crate) use self::step_activation::LiveTurn;
+pub(crate) use self::step_activation::ProposedSettings;
+pub(crate) use self::step_activation::SettingsDestination;
+pub(crate) use self::step_activation::SettingsOutcome;
+pub use self::step_activation::ThreadSettingsPersistence;
+pub(crate) use self::step_activation::await_settings_host;
 #[cfg(test)]
 use self::turn::AssistantMessageStreamParsers;
 use self::turn::PreparedToolRecommendations;
 use self::turn::RealtimeEventText;
-use self::turn::agent_message_text;
 #[cfg(test)]
 use self::turn::collect_explicit_app_ids_from_skill_items;
 use self::turn::realtime_text_for_event;
@@ -326,6 +368,7 @@ use self::turn_context::TurnContext;
 #[cfg(test)]
 mod rollout_reconstruction_tests;
 
+use self::prompts::PendingRequestPermissions;
 use crate::exec_policy::ExecPolicyUpdateError;
 use crate::guardian::GuardianReviewSessionManager;
 use crate::mcp::McpEnvironmentScope;
@@ -334,20 +377,16 @@ use crate::mcp::McpThreadIdentity;
 use crate::rollout::map_session_init_error;
 use crate::session::startup_prewarm::SessionStartupPrewarmHandle;
 use crate::shell;
-use crate::state::AcceptedUserInputResponse;
 use crate::state::AutoCompactWindowIds;
-use crate::state::AutoCompactWindowSnapshot;
 use crate::state::PendingApproval;
-use crate::state::PendingRequestPermissions;
 use crate::state::ReasoningEffortPin;
 use crate::state::SessionServices;
 use crate::state::SessionState;
-use crate::state::TaskKind;
+use crate::state::TurnKind;
 #[cfg(test)]
 use crate::stream_events_utils::HandleOutputCtx;
 #[cfg(test)]
 use crate::stream_events_utils::handle_output_item_done;
-use crate::tasks::ReviewTask;
 use crate::tools::ApprovalContext;
 use crate::tools::handlers::PreparedPermissionRequest;
 use crate::tools::network_approval::NetworkApprovalService;
@@ -363,7 +402,7 @@ use crate::turn_timing::record_turn_ttfm_metric;
 use crate::unified_exec::UnifiedExecProcessManager;
 use crate::windows_sandbox::WindowsSandboxLevelExt;
 use crate::windows_sandbox::local_binding_policy_for_sandbox;
-use crate::windows_sandbox::managed_proxy_routing_for_windows_sandbox;
+use codex_context_fragments::AnnotatedContent;
 use codex_core_plugins::PluginCommandAttribution;
 use codex_core_plugins::PluginsManager;
 use codex_git_utils::get_git_repo_root;
@@ -390,18 +429,16 @@ use codex_protocol::config_types::Settings;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::mcp::OPENAI_STANDARD_FORM_INPUT_EXTENSION_ID;
-use codex_protocol::models::LocalImagePreparation;
-use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::ApplyPatchApprovalRequestEvent;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::DeprecationNoticeEvent;
+use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
-use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::ModelRerouteEvent;
 use codex_protocol::protocol::ModelRerouteReason;
 use codex_protocol::protocol::ModelVerification;
@@ -430,6 +467,8 @@ use codex_protocol::turn_input::TurnStartOptions;
 use codex_protocol::user_input::UserInput;
 use codex_skills_extension::HostSkillsService;
 use codex_tools::ToolName;
+use codex_user_input::LocalImagePreparation;
+use codex_user_input::ResolvedUserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
 #[cfg(test)]
 use codex_utils_stream_parser::ProposedPlanSegment;
@@ -450,6 +489,18 @@ pub(crate) enum TokenUsageContext {
 pub(crate) enum NetworkApprovalTurn {
     Originating,
     AnyActive,
+}
+
+enum HistorySource<'a> {
+    Internal,
+    /// Client messages have already passed the fallible user-audio check.
+    Client,
+    Tool(&'a CancellationToken),
+}
+
+enum DurableRecord<'a> {
+    RealtimeHandoff(&'a crate::realtime_history::handoff::PreparedRealtimeInput),
+    RealtimeChunk,
 }
 
 /// Queue and lifecycle endpoints for a running [`Session`].
@@ -486,7 +537,9 @@ pub(crate) enum ForkPersistence {
     CopiedDeferred,
     Referenced {
         history_base: Option<HistoryPosition>,
+        last_inherited_turn_id: Option<String>,
         inherited_item_count: usize,
+        inherited_history_visibility: InheritedHistoryVisibility,
     },
 }
 
@@ -498,18 +551,59 @@ pub(crate) struct CompactionPrefix {
     pub(crate) auth_owner: Option<AuthOwner>,
 }
 
+/// Collect note contents asynchronously, then render the hint with the installed window ID.
+pub(crate) struct PreparedInitialContext {
+    prefix: Vec<ResponseItem>,
+    items: Vec<ResponseItem>,
+    window_hint: Option<PreparedWindowHint>,
+}
+
+struct PreparedWindowHint {
+    index: usize,
+    hints: Vec<AnnotatedContent>,
+}
+
+impl PreparedInitialContext {
+    pub(crate) fn render(
+        mut self,
+        step: &StepContext,
+        ids: AutoCompactWindowIds,
+    ) -> (Vec<ResponseItem>, Vec<ResponseItem>) {
+        if let Some(PreparedWindowHint { index, hints }) = self.window_hint {
+            let hint = TokenBudgetContext::render_for_step(step, ids, hints);
+            self.items.insert(index, hint);
+        }
+        (self.prefix, self.items)
+    }
+}
+
 pub(crate) enum CompactedHistoryInstallation<'a> {
-    Complete(CompactedHistoryMetadata),
+    /// Install a local audio-only checkpoint if this exact history is still current.
+    AudioBudget {
+        snapshot: &'a ContextManager,
+        step: &'a StepContext,
+    },
+    Complete(
+        CompactedHistoryMetadata,
+        Option<(&'a CompactionTraceContext, &'a ContextManager)>,
+    ),
     Prefix(PrefixCompactionInstallation<'a>),
 }
 
 impl From<CompactedHistoryMetadata> for CompactedHistoryInstallation<'_> {
     fn from(metadata: CompactedHistoryMetadata) -> Self {
-        Self::Complete(metadata)
+        Self::Complete(metadata, None)
     }
 }
 
+pub(crate) enum ChildServiceTier {
+    Requested(String),
+    /// Internal reload supplies the parent's defaults. Restore a child-owned choice from history.
+    Reload,
+}
+
 pub(crate) struct SessionSpawnArgs {
+    pub(crate) child_service_tier: Option<ChildServiceTier>,
     pub(crate) attached_thread: bool,
     pub(crate) startup: Option<Arc<startup::SessionStartup>>,
     pub(crate) config: Config,
@@ -526,9 +620,11 @@ pub(crate) struct SessionSpawnArgs {
     pub(crate) skills_service: Arc<HostSkillsService>,
     pub(crate) plugins_manager: Arc<PluginsManager>,
     pub(crate) mcp_manager: Arc<McpManager>,
+    pub(crate) network_proxy_hosting: crate::NetworkProxyHosting,
     pub(crate) code_mode_session_provider: Arc<dyn codex_code_mode::CodeModeSessionProvider>,
     pub(crate) extensions: Arc<codex_extension_api::ExtensionRegistry<crate::config::Config>>,
     pub(crate) conversation_history: InitialHistory,
+    pub(crate) create_preparation: Option<ThreadStoreCreatePreparation>,
     pub(crate) resume_preparation: Option<ThreadStoreResumePreparation>,
     pub(crate) history_initialization: HistoryInitialization,
     pub(crate) disabled_plugin_ids: Option<Vec<String>>,
@@ -544,6 +640,7 @@ pub(crate) struct SessionSpawnArgs {
     pub(crate) metrics_service_name: Option<String>,
     pub(crate) inherited_exec_policy: Option<Arc<ExecPolicyManager>>,
     pub(crate) inherited_environments: Option<TurnEnvironmentSnapshot>,
+    pub(crate) inherited_model_id_mapping: Option<Arc<SessionModelIdMapping>>,
     /// Parent rollout trace used only to derive fresh spawned child traces.
     ///
     /// Root sessions and non-thread-spawn subagents pass a disabled context;
@@ -585,19 +682,84 @@ pub(crate) fn resolve_multi_agent_version(
         })
 }
 
+// A resumed thread can reuse an internal turn ID. Identify each capture independently.
+struct PreparationId(Uuid);
+
+impl PreparationId {
+    fn reserve(turn: &TurnContext) -> Option<Uuid> {
+        // Startup and restore prewarm have a separate startup phase and no response turn.
+        (turn.sub_id != INITIAL_SUBMIT_ID).then(Uuid::now_v7)
+    }
+}
+
+// Attach the slot before timing selection so an extension-store lock wait counts as preparation.
+type PendingPreparation = std::sync::OnceLock<DeferredPreparation>;
+
+struct DeferredPreparation {
+    id: Uuid,
+    timing: StepPreparationTiming,
+    available: Instant,
+}
+
+impl DeferredPreparation {
+    fn summary(&self, selected: Instant, finished: Instant) -> (u64, [u64; 4]) {
+        // Include the same retention work as a regular capture, excluding only
+        // the interval during which the prepared candidate was awaiting selection.
+        let deferred = selected.duration_since(self.available);
+        (
+            deferred.as_micros() as u64,
+            self.timing.offsets(finished - deferred),
+        )
+    }
+}
+
+// The two branches overlap. All offsets share one monotonic origin.
+struct StepPreparationTiming {
+    started: Instant,
+    instructions: Instant,
+    tools: Instant,
+    joined: Instant,
+}
+
+impl StepPreparationTiming {
+    fn offsets(&self, end: Instant) -> [u64; 4] {
+        [self.instructions, self.tools, self.joined, end]
+            .map(|at| at.duration_since(self.started).as_micros() as u64)
+    }
+}
+
 pub(crate) const INITIAL_SUBMIT_ID: &str = "";
 pub(crate) const SUBMISSION_CHANNEL_CAPACITY: usize = 512;
+// Allow short bursts, but avoid queuing a large status on every poll for a stalled client.
+const MCP_PROGRESS_BACKLOG_LIMIT: usize = 8;
 const CYBER_VERIFY_URL: &str = "https://chatgpt.com/cyber";
 const CYBER_SAFETY_URL: &str = "https://developers.openai.com/codex/concepts/cyber-safety";
 
 pub(crate) fn assign_missing_item_id(
     item: &mut ResponseItem,
-    item_id_generator: &codex_protocol::ItemIdGenerator,
+    context_ids: &codex_thread_context_ids::ThreadContextIds,
 ) {
     if item.id().is_none_or(|id| id.is_empty())
         && let Some(prefix) = item.id_prefix()
     {
-        item.set_id(Some(item_id_generator(prefix)));
+        item.set_id(Some(context_ids.next_item(prefix)));
+    }
+}
+
+fn apply_mcp_argument_policy(
+    features: &ManagedFeatures,
+    event: &EventMsg,
+    metadata: &mut Option<RolloutEventMetadata>,
+) {
+    if let EventMsg::ItemCompleted(ItemCompletedEvent {
+        item: TurnItem::McpToolCall(_),
+        ..
+    }) = event
+    {
+        let preserve = !features.enabled(Feature::TruncateMcpArguments);
+        if preserve || metadata.is_some() {
+            metadata.get_or_insert_default().persist_full_mcp_arguments = preserve;
+        }
     }
 }
 
@@ -606,6 +768,15 @@ impl Session {
         CompactionResumeMetadata {
             next_item_ordinal: None,
             rejected_audio_file_ids: state.history.rejected_audio_file_ids(),
+            spawn_environment_grant: state
+                .session_configuration
+                .original_config_do_not_use
+                .spawn_environment_ids
+                .clone()
+                .map(|environment_ids| codex_history::SpawnEnvironmentGrant {
+                    thread_id: self.thread_id(),
+                    environment_ids,
+                }),
             dynamic_tools: Some(Box::new(DynamicToolsSnapshot {
                 thread_id: self.thread_id(),
                 tools: state.persisted_dynamic_tools.to_vec(),
@@ -700,14 +871,20 @@ impl Session {
     }
 
     async fn initialize(args: SessionSpawnArgs) -> CodexResult<(Arc<Self>, SessionIo)> {
-        args.config
-            .config_layer_stack
-            .ensure_config_server_applied()?;
+        let layers = &args.config.config_layer_stack;
+        layers.ensure_config_server_applied()?;
+        // The policy applies to the device hosting Core, regardless of the executor.
+        if !layers.requirements().local_allowed() {
+            return Err(CodexErr::InvalidRequest(
+                "Local sessions are not allowed on this device.".to_string(),
+            ));
+        }
         args.config.validate_windows_mxc_requirement()?;
         let SessionSpawnArgs {
             attached_thread,
             startup,
             config,
+            child_service_tier,
             request_country,
             prompt_cache_key,
             allow_provider_model_fallback,
@@ -721,9 +898,11 @@ impl Session {
             skills_service,
             plugins_manager,
             mcp_manager,
+            network_proxy_hosting,
             code_mode_session_provider,
             extensions,
             conversation_history,
+            create_preparation,
             resume_preparation,
             history_initialization,
             disabled_plugin_ids,
@@ -740,6 +919,7 @@ impl Session {
             user_shell_override,
             inherited_exec_policy,
             inherited_environments,
+            inherited_model_id_mapping,
             parent_rollout_thread_trace,
             parent_trace: _,
             environment_requests,
@@ -784,12 +964,10 @@ impl Session {
                     roots
                 }
             };
-        let environment_selections = environment_requests
-            .into_iter()
-            .map(|request| TurnEnvironmentSelection::new(request, &selected_capability_roots))
-            .collect::<Vec<_>>();
+        let environment_selections =
+            TurnEnvironmentSelection::select_all(environment_requests, &selected_capability_roots);
         // Enforce snapshot-only instructions for both managed and inline isolated sessions.
-        let instructions = if isolation == codex_extension_api::SessionIsolation::Isolated {
+        let instructions = if isolation != codex_extension_api::SessionIsolation::Inherit {
             SessionInstructions {
                 user: instructions.user,
                 thread: instructions.thread,
@@ -799,7 +977,7 @@ impl Session {
         } else {
             instructions
         };
-        let exec_policy = if isolation == codex_extension_api::SessionIsolation::Isolated {
+        let exec_policy = if isolation != codex_extension_api::SessionIsolation::Inherit {
             let source_requirements = config
                 .config_layer_stack
                 .requirements()
@@ -856,6 +1034,32 @@ impl Session {
             allow_provider_model_fallback,
         )
         .await?;
+        // A side fork can inherit Persistent from either the parent or the server config.
+        // Leave the effort unset so the resolved model supplies its default, if any.
+        if matches!(&conversation_history, InitialHistory::Forked(_))
+            && thread_source.as_ref().map(ThreadSource::as_str) == Some(ThreadSource::TUI_SIDE_CHAT)
+            && matches!(
+                config.model_reasoning_effort,
+                None | Some(ReasoningEffortConfig::Persistent)
+            )
+        {
+            let config = Arc::make_mut(&mut config);
+            config.model_reasoning_effort = None;
+            if model_info.default_reasoning_level == Some(ReasoningEffortConfig::Persistent) {
+                // Prefer Medium when available, otherwise follow the catalog's order.
+                let alternative = model_info
+                    .supported_reasoning_levels
+                    .iter()
+                    .filter(|preset| preset.effort != ReasoningEffortConfig::Persistent)
+                    .min_by_key(|preset| preset.effort != ReasoningEffortConfig::Medium)
+                    .ok_or_else(|| {
+                        CodexErr::InvalidRequest(format!(
+                            "Model {model} has no non-persistent reasoning effort for side chats."
+                        ))
+                    })?;
+                config.model_reasoning_effort = Some(alternative.effort.clone());
+            }
+        }
         let requested_approvals_reviewer = config
             .requested_approvals_reviewer
             .unwrap_or(config.approvals_reviewer);
@@ -913,26 +1117,33 @@ impl Session {
         }
 
         let auth = auth_manager.auth_cached();
-        // Forked subagents keep their parent's activation with the copied history.
-        // Fresh children restore configured preferences before applying startup defaults.
-        let inherits_token_budget = matches!(&conversation_history, InitialHistory::Forked(_))
-            && config.token_budget_startup_config.is_some();
-        if !inherits_token_budget {
-            Arc::make_mut(&mut config)
-                .prepare_token_budget_for_startup()
-                .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
-            // Resolve activation for this runtime, including when resuming saved history.
-            token_budget::apply_experimental_context(
-                Arc::make_mut(&mut config),
-                auth.as_ref(),
-                &model_info,
-            )?;
-            token_budget::apply_model_defaults(Arc::make_mut(&mut config), &model_info);
+        let startup_config = Arc::make_mut(&mut config);
+        startup_config
+            .prepare_token_budget_for_startup()
+            .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
+        token_budget::apply_experimental_context(startup_config, auth.as_ref(), &model_info)?;
+        // Keep the starting model's defaults out of the configuration used to build later turns.
+        let turn_defaults = Arc::clone(&config);
+        if let Some(budget) = token_budget::model_defaults(&config, &model_info) {
+            token_budget::apply_model_defaults(Arc::make_mut(&mut config), budget);
         }
         let configured_config = Arc::clone(&config);
-        let multi_agent_version = config.multi_agent_version_override().or_else(|| {
-            resolve_multi_agent_version(&conversation_history, inherited_multi_agent_version)
-        });
+        let inherited =
+            resolve_multi_agent_version(&conversation_history, inherited_multi_agent_version);
+        // The feature selects the shared runtime. A fresh root's first turn selects
+        // its tool version, which may differ from the startup model's preference.
+        let multi_agent_version = if isolation == codex_extension_api::SessionIsolation::Explicit {
+            Some(MultiAgentVersion::Disabled)
+        } else if inherited.is_none()
+            && !session_source.is_non_root_agent()
+            && config.features.enabled(Feature::MultiAgentV2)
+        {
+            None
+        } else {
+            config
+                .multi_agent_version_override(inherited.or(model_info.multi_agent_version))
+                .or(inherited)
+        };
         let history_mode = conversation_history.get_history_mode(
             requested_history_mode.unwrap_or_else(|| thread_store.default_history_mode()),
         );
@@ -968,19 +1179,10 @@ impl Session {
         });
         // TODO (aibrahim): Consolidate config.model and config.model_reasoning_effort into config.collaboration_mode
         // to avoid extracting these fields separately and constructing CollaborationMode here.
+        let saved_settings = conversation_history.resumed_thread_settings();
         let persisted_collaboration_mode = match &conversation_history {
-            InitialHistory::Resumed(resumed) => resumed
-                .history
-                .iter()
-                .rev()
-                .find_map(|item| match item {
-                    RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))
-                        if event.thread_id == Some(resumed.conversation_id) =>
-                    {
-                        Some(&event.thread_settings.collaboration_mode)
-                    }
-                    _ => None,
-                })
+            InitialHistory::Resumed(resumed) => saved_settings
+                .map(|settings| &settings.collaboration_mode)
                 .or_else(|| {
                     resumed
                         .history
@@ -1011,8 +1213,23 @@ impl Session {
                 /*developer_instructions*/ None,
             )
         });
+        let mut spawn_service_tier_override =
+            saved_settings.and_then(|settings| settings.spawn_service_tier_override.clone());
+        let service_tier = match child_service_tier {
+            Some(ChildServiceTier::Requested(tier)) => {
+                spawn_service_tier_override = Some(SpawnServiceTierOverride {
+                    inherited_service_tier: config.service_tier.clone(),
+                });
+                Some(tier)
+            }
+            Some(ChildServiceTier::Reload) if spawn_service_tier_override.is_some() => {
+                saved_settings.and_then(|settings| settings.service_tier.clone())
+            }
+            // A caller resuming a thread can explicitly change or clear its tier.
+            Some(ChildServiceTier::Reload) | None => config.service_tier.clone(),
+        };
         let initial_service_tier_warning = unsupported_service_tier_warning(
-            config.service_tier.as_deref(),
+            service_tier.as_deref(),
             &config.features,
             &model_info,
         );
@@ -1024,25 +1241,42 @@ impl Session {
         let enable_full_access_form_input = !root_capabilities_restricted
             && matches!(thread_source.as_ref(), Some(ThreadSource::User))
             && client_mcp_extensions.contains(OPENAI_STANDARD_FORM_INPUT_EXTENSION_ID);
-        let provider_auth = codex_model_provider::ProviderAuthContext {
-            credentials: Arc::clone(&auth_manager),
-            runtime_auth: configured_runtime.map(|runtime| (runtime, config.runtime_auth_mode)),
-        };
+        let provider_auth = thread_extension_init
+            .get::<crate::guardian::GuardianReviewerInference>()
+            .map_or_else(
+                || codex_model_provider::ProviderAuthContext {
+                    credentials: Arc::clone(&auth_manager),
+                    runtime_auth: configured_runtime
+                        .map(|runtime| (runtime, config.runtime_auth_mode)),
+                },
+                |inference| inference.0.auth.clone(),
+            );
         // Replace any inherited context before startup hooks see this thread's effective auth.
         thread_extension_init.insert(provider_auth.clone());
-        let session_configuration = SessionConfiguration {
+        if config.guardian_model_provider.is_some()
+            && thread_extension_init
+                .get::<crate::guardian::GuardianInferenceContext>()
+                .is_none()
+        {
+            return Err(CodexErr::InvalidRequest(
+                "host-selected Guardian inference context is not initialized".to_string(),
+            ));
+        }
+        let mut session_configuration = SessionConfiguration {
             turn_extension_init,
             provider: provider_auth.model_provider(config.model_provider.clone()),
             step_settings: Arc::new(StepSettings {
                 request_country,
                 collaboration_mode,
+                effort_before_override: None,
                 reasoning_summary: config.model_reasoning_summary,
-                service_tier: config.service_tier.clone(),
+                service_tier,
+                spawn_service_tier_override,
                 personality: config.personality,
                 approval_policy: config.permissions.approval_policy.clone(),
                 approvals_reviewer: config.approvals_reviewer,
             }),
-            environments: environment_selections.clone(),
+            environments: environment_selections,
             model_info_overrides: config.to_models_manager_config().into(),
             developer_instructions: config.developer_instructions.clone(),
             base_instructions,
@@ -1057,7 +1291,8 @@ impl Session {
             codex_home: config.codex_home.clone(),
             thread_name: None,
             disabled_plugin_ids,
-            original_config_do_not_use: Arc::clone(&config),
+            guardian_retention: config.guardian_retention_policy(),
+            original_config_do_not_use: turn_defaults,
             metrics_service_name,
             app_server_client_name: None,
             app_server_client_version: None,
@@ -1072,6 +1307,25 @@ impl Session {
             dynamic_tools: Arc::from(dynamic_tools),
             user_shell_override,
         };
+        if matches!(conversation_history, InitialHistory::Resumed(_))
+            && let Some(captured) = &inherited_environments
+        {
+            // A reloaded worker can keep FromThread only if it still infers the saved grant.
+            let defaults = session_configuration.environment_defaults();
+            for slot in &mut session_configuration.environments {
+                if slot.config == EnvironmentConfigState::FromThread
+                    && let Some(bound) = captured.get(&slot.environment_id)
+                    && bound.inherited_offline()
+                    && bound.selection().config
+                        != EnvironmentConfigState::Ready(defaults.for_selection(slot))
+                {
+                    slot.config = EnvironmentConfigState::Failed(
+                        "Resumed thread defaults differ from the verified grant.".into(),
+                    );
+                }
+            }
+        }
+        let environment_selections = session_configuration.environments.clone();
         session_configuration
             .validate(&environment_selections)
             .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
@@ -1105,6 +1359,7 @@ impl Session {
             skills_service,
             plugins_manager,
             mcp_manager.clone(),
+            network_proxy_hosting,
             code_mode_session_provider,
             extensions,
             thread_extension_init,
@@ -1113,9 +1368,11 @@ impl Session {
             reserved_thread_id,
             environment_manager,
             inherited_environments,
+            inherited_model_id_mapping,
             analytics_events_client,
             image_store,
             thread_store,
+            create_preparation,
             resume_preparation,
             parent_rollout_thread_trace,
             attestation_provider,
@@ -1164,7 +1421,7 @@ impl Session {
 
         if let Some(startup) = startup {
             let _ = startup.io.set(io.clone());
-            startup.persistence.lock().await.commit();
+            startup.take_persistence().await.commit();
         }
         // A required MCP server must not block startup waiting for form input.
         if enable_full_access_form_input {
@@ -1203,7 +1460,7 @@ impl SessionIo {
         } = op.into();
         let sub = Submission {
             id: id.clone(),
-            op,
+            op: op.into(),
             turn_extension_init,
             trace,
             parent_turn_id,
@@ -1233,7 +1490,7 @@ impl SessionIo {
     /// session loop exits before replying, the caller gets `InternalAgentDied`.
     pub(crate) async fn submit_turn_input(
         &self,
-        request: impl Into<WithTurnExtensionData<TurnInputRequest>>,
+        request: impl Into<WithTurnExtensionData<TurnInputRequest<ResolvedUserInput>>>,
         mode: TurnInputMode,
     ) -> CodexResult<TurnInputSubmission> {
         let id = new_submission_id();
@@ -1245,7 +1502,7 @@ impl SessionIo {
         let trace = request.trace.take();
         self.submit_with_id(Box::new(Submission {
             id,
-            op: Op::TurnInput {
+            op: SubmissionOp::TurnInput {
                 request: Box::new(request),
                 mode,
                 reply: reply_tx,
@@ -1276,7 +1533,8 @@ impl SessionIo {
                 thread_settings,
                 start_options,
                 reply: reply_tx,
-            },
+            }
+            .into(),
             trace,
             turn_extension_init,
             parent_turn_id: None,
@@ -1406,6 +1664,23 @@ async fn thread_title_from_thread_store(
     (!title.is_empty() && thread.preview.trim() != title).then(|| title.to_string())
 }
 
+#[instrument(
+    name = "tool_contributor.prepare_for_step",
+    level = "info",
+    skip_all,
+    fields(contributor = contributor.trace_name())
+)]
+async fn prepare_tool_contributor_for_step(
+    contributor: &dyn codex_extension_api::ToolContributor,
+    input: codex_extension_api::StepPreparationInput<'_>,
+    cancellation_token: &CancellationToken,
+) -> Result<(), codex_async_utils::CancelErr> {
+    contributor
+        .prepare_for_step(input)
+        .or_cancel(cancellation_token)
+        .await
+}
+
 impl Session {
     pub(crate) async fn app_server_client_metadata(&self) -> AppServerClientMetadata {
         let state = self.state.lock().await;
@@ -1449,12 +1724,13 @@ impl Session {
         spec: &crate::config::NetworkProxySpec,
         exec_policy: &codex_execpolicy::Policy,
         permission_profile: &PermissionProfile,
+        hosting: crate::NetworkProxyHosting,
         windows_sandbox_type: SandboxType,
         network_policy_decider: Option<Arc<dyn codex_network_proxy::NetworkPolicyDecider>>,
         blocked_request_observer: Option<Arc<dyn codex_network_proxy::BlockedRequestObserver>>,
         managed_network_requirements_enabled: bool,
         audit_metadata: NetworkProxyAuditMetadata,
-    ) -> anyhow::Result<(StartedNetworkProxy, SessionNetworkProxyRuntime)> {
+    ) -> anyhow::Result<(StartedNetworkProxy, Option<SessionNetworkProxyRuntime>)> {
         let spec = spec
             .with_exec_policy_network_rules(exec_policy)
             .map_err(|err| {
@@ -1466,6 +1742,7 @@ impl Session {
             .unwrap_or_else(|_| spec.clone());
         let network_proxy = spec
             .start_proxy(
+                hosting,
                 permission_profile,
                 managed_proxy_routing_for_windows_sandbox(windows_sandbox_type),
                 local_binding_policy_for_sandbox(windows_sandbox_type, Some(std::env::consts::OS)),
@@ -1476,13 +1753,14 @@ impl Session {
             )
             .await
             .map_err(|err| anyhow::anyhow!("failed to start managed network proxy: {err}"))?;
-        let session_network_proxy = {
-            let proxy = network_proxy.proxy();
-            SessionNetworkProxyRuntime {
-                http_addr: proxy.http_addr().to_string(),
-                socks_addr: proxy.socks_addr().to_string(),
-            }
-        };
+        let session_network_proxy =
+            network_proxy
+                .proxy()
+                .local_runtime()
+                .map(|local| SessionNetworkProxyRuntime {
+                    http_addr: local.http_addr().to_string(),
+                    socks_addr: local.socks_addr().to_string(),
+                });
         Ok((network_proxy, session_network_proxy))
     }
 
@@ -1539,20 +1817,24 @@ impl Session {
         }
         let managed_proxy_routing =
             managed_proxy_routing_for_windows_sandbox(session_configuration.windows_sandbox_type);
+        let broker_enabled = spec.credential_broker_enabled();
         let started_proxy = self.services.network_proxy.load_full();
         let network_policy_decider = started_proxy
             .as_ref()
             .and_then(|started_proxy| started_proxy.network_policy_decider());
         if let Some(started_proxy) = started_proxy
-            && started_proxy.proxy().managed_proxy_routing() == managed_proxy_routing
+            && started_proxy
+                .proxy()
+                .local_runtime()
+                .is_none_or(|local| local.managed_proxy_routing() == managed_proxy_routing)
         {
             if let Err(err) = spec.apply_to_started_proxy(started_proxy.as_ref()).await {
                 warn!("failed to refresh managed network proxy for sandbox change: {err}");
             } else {
                 self.services
                     .turn_environments
-                    .set_snapshot_credential_broker(if spec.credential_broker_enabled() {
-                        SnapshotCredentialBrokerState::Ready(started_proxy.proxy())
+                    .set_snapshot_credential_broker(if broker_enabled {
+                        SnapshotCredentialBrokerState::for_proxy(started_proxy.proxy())
                     } else {
                         SnapshotCredentialBrokerState::Inactive
                     });
@@ -1564,21 +1846,22 @@ impl Session {
             &spec,
             current_exec_policy.as_ref(),
             &session_configuration.permission_profile(),
+            self.services.network_proxy_hosting,
             session_configuration.windows_sandbox_type,
             network_policy_decider,
-            Some(build_blocked_request_observer(Arc::clone(
-                &self.services.network_approval,
-            ))),
+            (self.services.network_proxy_hosting == crate::NetworkProxyHosting::Local).then(|| {
+                build_blocked_request_observer(Arc::clone(&self.services.network_approval))
+            }),
             self.services.managed_network_requirements_configured,
             self.services.network_proxy_audit_metadata.clone(),
         )
         .await
         {
             Ok((started_proxy, _session_network_proxy)) => {
-                if spec.credential_broker_enabled() {
+                if broker_enabled {
                     self.services
                         .turn_environments
-                        .set_snapshot_credential_broker(SnapshotCredentialBrokerState::Ready(
+                        .set_snapshot_credential_broker(SnapshotCredentialBrokerState::for_proxy(
                             started_proxy.proxy(),
                         ));
                 }
@@ -1589,7 +1872,7 @@ impl Session {
             Err(err) => {
                 self.services
                     .turn_environments
-                    .set_snapshot_credential_broker(if spec.credential_broker_enabled() {
+                    .set_snapshot_credential_broker(if broker_enabled {
                         SnapshotCredentialBrokerState::Unavailable
                     } else {
                         SnapshotCredentialBrokerState::Inactive
@@ -1606,7 +1889,7 @@ impl Session {
     }
 
     pub(crate) fn subscribe_elicitation_pause_state(&self) -> watch::Receiver<bool> {
-        self.services.elicitations.subscribe()
+        self.services.elicitations.tool_results.subscribe()
     }
 
     pub(crate) fn mark_interrupted(&self) {
@@ -1685,14 +1968,11 @@ impl Session {
         state.get_total_token_usage()
     }
 
-    pub(crate) async fn auto_compact_window_snapshot(&self) -> AutoCompactWindowSnapshot {
-        let state = self.state.lock().await;
-        state.auto_compact_window_snapshot()
-    }
-
     pub(crate) async fn estimated_tokens_since_last_usage(&self) -> i64 {
         let state = self.state.lock().await;
-        state.history.estimated_tokens_since_last_usage()
+        state
+            .history
+            .estimated_tokens_since_last_usage(/*use_file_image_dimensions*/ false)
     }
 
     pub(crate) async fn total_token_usage(&self) -> Option<TokenUsage> {
@@ -1711,6 +1991,10 @@ impl Session {
         state.token_info()
     }
 
+    pub(crate) async fn last_sampling_cot_removed(&self) -> Option<bool> {
+        self.state.lock().await.last_sampling_cot_removed
+    }
+
     pub(crate) async fn get_estimated_token_count(
         &self,
         turn_context: &TurnContext,
@@ -1724,6 +2008,18 @@ impl Session {
         BaseInstructions {
             text: state.session_configuration.base_instructions.clone(),
             provenance: state.base_instructions_provenance.clone(),
+        }
+    }
+
+    /// Incremental windows carry both instructions and tool declarations in history.
+    pub(crate) async fn top_level_instructions(
+        &self,
+        step: &StepContext,
+    ) -> Option<BaseInstructions> {
+        if self.current_window_uses_incremental_tools(step).await {
+            None
+        } else {
+            Some(self.get_prompt_base_instructions().await)
         }
     }
 
@@ -1805,10 +2101,10 @@ impl Session {
                 let turn_context = self.new_default_turn().await;
                 let rollout_items = resumed_history.history;
                 if matches!(
-                    rollout_items.iter().rev().find_map(|item| match item {
-                        RolloutItem::EventMsg(event) => agent_status_from_event(event),
-                        _ => None,
-                    }),
+                    rollout_items
+                        .iter()
+                        .rev()
+                        .find_map(|item| { item.event_msg().and_then(agent_status_from_event) }),
                     Some(AgentStatus::Interrupted)
                 ) {
                     self.agent_status.send_replace(AgentStatus::Interrupted);
@@ -1849,11 +2145,10 @@ impl Session {
                 let thread_id = self.thread_id();
                 let current_settings = self.thread_settings_snapshot().await;
                 let persisted_settings = rollout_items.iter().rev().find_map(|item| match item {
-                    RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))
-                        if event.thread_id == Some(thread_id) =>
-                    {
-                        Some(&event.thread_settings)
-                    }
+                    RolloutItem::EventMsg {
+                        event: EventMsg::ThreadSettingsApplied(event),
+                        ..
+                    } if event.thread_id == Some(thread_id) => Some(&event.thread_settings),
                     _ => None,
                 });
                 // Persist changed effective settings even when no turn follows the resume.
@@ -1914,6 +2209,10 @@ impl Session {
                         rollout_items.push(thread_settings_applied);
                     }
                     ForkPersistence::Copied | ForkPersistence::CopiedDeferred => {
+                        // A review's usage belongs only to the thread that requested it.
+                        rollout_items.retain(|item| {
+                            !matches!(item.event_msg(), Some(EventMsg::RawResponseCompleted(event)) if event.guardian.is_some())
+                        });
                         // Keep the copied prefix and effective child settings in one append so a
                         // cold resume cannot observe inherited settings as the latest value.
                         rollout_items.push(thread_settings_applied);
@@ -1977,11 +2276,9 @@ impl Session {
         rollout_items: &[RolloutItem],
     ) -> Option<PreviousTurnSettings> {
         if let Some(history) = &self.realtime_history {
-            history
-                .lock()
-                .await
-                .observation_clock
-                .restore(rollout_items);
+            let mut history = history.lock().await;
+            history.observation_clock.restore(rollout_items);
+            history.restore_handoffs(rollout_items);
         }
         let rollout_reconstruction::RolloutReconstruction {
             mut history,
@@ -2038,14 +2335,13 @@ impl Session {
         // checkpoint can make reconstruction depend on reviewer compatibility.
         let reviewer_compaction_hash = if codex_history::CompactionCheckpoint::latest(&history)
             .is_some_and(codex_history::CompactionCheckpoint::is_usable)
-            && turn_context
-                .config
-                .features
-                .enabled(Feature::GuardianReuseParentCompaction)
+            && turn_context.config.guardian_reuses_parent_compaction()
         {
             let context = crate::guardian::GuardianReviewContext::from(turn_context);
-            let (_, reviewer) = crate::guardian::resolve_review_model(self, &context).await;
-            reviewer.comp_hash.clone()
+            crate::guardian::resolve_review_model(self, &context)
+                .await
+                .ok()
+                .and_then(|(_, reviewer)| reviewer.comp_hash.clone())
         } else {
             None
         };
@@ -2057,6 +2353,15 @@ impl Session {
                 HistoryReplacement::Reset,
             );
             state.history.restored_through_sequence = state.history.input_sequence();
+            if !self.services.executed_tool_calls.captures_result_bodies() {
+                // Partial output advances the history checkpoint even if the sample failed.
+                let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
+                let recipient =
+                    (!hosted).then_some(turn_context.turn_metadata_state.agent_name.as_str());
+                let mut pending = Arc::<crate::turn_metadata::PendingReports>::default();
+                pending.record_unknown(state.history.annotated_items(), recipient);
+                state.pending_reports = pending;
+            }
             state
                 .history
                 .restore_rejected_audio_file_ids(rejected_audio_file_ids);
@@ -2120,7 +2425,10 @@ impl Session {
 
     fn last_token_info_from_rollout(rollout_items: &[RolloutItem]) -> Option<TokenUsageInfo> {
         rollout_items.iter().rev().find_map(|item| match item {
-            RolloutItem::EventMsg(EventMsg::TokenCount(ev)) => ev.info.clone(),
+            RolloutItem::EventMsg {
+                event: EventMsg::TokenCount(ev),
+                ..
+            } => ev.info.clone(),
             _ => None,
         })
     }
@@ -2189,18 +2497,13 @@ impl Session {
             credential_masking_warning,
         ) = {
             let mut state = self.state.lock().await;
-            let mut updated =
-                match self.apply_session_settings(&state.session_configuration, &updates) {
-                    Ok(updated) => updated,
-                    Err(err) => {
-                        warn!("rejected session settings update: {err}");
-                        return Err(err);
-                    }
-                };
-
-            if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
-                model_catalog_settings::normalize(&mut updated.step_settings, &catalog);
-            }
+            let updated = match self.prepare_settings(&state.session_configuration, &updates) {
+                Ok(updated) => updated,
+                Err(err) => {
+                    warn!("rejected session settings update: {err}");
+                    return Err(err);
+                }
+            };
 
             if !should_commit(&state.session_configuration, &updated) {
                 return Ok(None);
@@ -2219,7 +2522,7 @@ impl Session {
                             )
                 });
             let previous_config = notify_config_contributors
-                .then(|| self.build_effective_session_config(&state.session_configuration));
+                .then(|| Self::build_effective_session_config(&state.session_configuration));
             let current = &state.session_configuration;
             let refresh_network_proxy = current.permission_profile()
                 != updated.permission_profile()
@@ -2272,7 +2575,7 @@ impl Session {
                 None
             };
             let new_config = notify_config_contributors
-                .then(|| self.build_effective_session_config(&state.session_configuration));
+                .then(|| Self::build_effective_session_config(&state.session_configuration));
             let commit = SessionSettingsCommit {
                 configuration: state.session_configuration.clone(),
                 snapshot: state
@@ -2317,17 +2620,27 @@ impl Session {
         Ok(Some(commit))
     }
 
+    fn prepare_settings(
+        &self,
+        current: &SessionConfiguration,
+        updates: &SessionSettingsUpdate,
+    ) -> ConstraintResult<SessionConfiguration> {
+        let mut candidate = self.apply_session_settings(current, updates)?;
+        if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
+            model_catalog_settings::normalize(&mut candidate.step_settings, &catalog);
+        }
+        Ok(candidate)
+    }
+
     pub(crate) async fn preview_settings(
         &self,
         updates: &SessionSettingsUpdate,
     ) -> ConstraintResult<ThreadConfigSnapshot> {
         let configuration = {
             let state = self.state.lock().await;
-            self.apply_session_settings(&state.session_configuration, updates)?
+            self.prepare_settings(&state.session_configuration, updates)?
         };
-        Ok(self
-            .effective_thread_config_snapshot(&configuration, configuration.environments.clone())
-            .await)
+        Ok(configuration.thread_config_snapshot(configuration.environments.clone()))
     }
 
     pub(crate) async fn selected_model_info(&self) -> Arc<ModelInfo> {
@@ -2343,6 +2656,24 @@ impl Session {
             .resolve_model_info(self.services.models_manager.as_ref(), &overrides)
             .await
             .model
+    }
+
+    pub(crate) async fn configured_snapshot(&self) -> ThreadConfigSnapshot {
+        let state = self.state.lock().await;
+        let configuration = &state.session_configuration;
+        configuration.thread_config_snapshot(configuration.environments.clone())
+    }
+
+    pub(crate) async fn thread_view_settings(&self) -> crate::ThreadViewSettings {
+        let state = self.state.lock().await;
+        let configuration = &state.session_configuration;
+        let collaboration = &configuration.step_settings.collaboration_mode;
+        crate::ThreadViewSettings {
+            model: collaboration.model().to_string(),
+            reasoning_effort: collaboration.reasoning_effort(),
+            environments: configuration.environments.iter().map(Into::into).collect(),
+            session_source: configuration.session_source.clone(),
+        }
     }
 
     pub(crate) async fn thread_config_snapshot(&self) -> ThreadConfigSnapshot {
@@ -2413,12 +2744,15 @@ impl Session {
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
     ) -> ConstraintResult<()> {
-        self.update_settings(SessionSettingsUpdate {
-            app_server_client_name,
-            app_server_client_version,
-            ..Default::default()
-        })
-        .await?;
+        // A new turn may supply a valid replacement for a model blocked by policy.
+        // Recording its client identity must not validate the old model first.
+        let configuration = &mut self.state.lock().await.session_configuration;
+        if let Some(name) = app_server_client_name {
+            configuration.app_server_client_name = Some(name);
+        }
+        if let Some(version) = app_server_client_version {
+            configuration.app_server_client_version = Some(version);
+        }
         Ok(())
     }
 
@@ -2462,7 +2796,7 @@ impl Session {
                 state.reasoning_effort_pin.clone(),
             )
         };
-        let config = self.build_effective_session_config(&configuration);
+        let config = Self::build_effective_session_config(&configuration);
         if !config.features.enabled(Feature::ReasoningEffortOverride) {
             let model = configuration
                 .step_settings
@@ -2536,11 +2870,16 @@ impl Session {
     }
 
     pub(crate) async fn refresh_hooks(&self, mut config: Arc<Config>) {
+        // Explicit sessions keep the managed hooks admitted at startup until shutdown.
+        if self.isolation == codex_extension_api::SessionIsolation::Explicit {
+            return;
+        }
         loop {
             let disabled_plugin_ids = self.state.lock().await.active_disabled_plugin_ids.clone();
             let environments = self.services.turn_environments.snapshot().await;
             let hooks_config = build_hooks_config(
                 config.as_ref(),
+                self.isolation,
                 self.services.plugins_manager.as_ref(),
                 environments.single_local_environment(),
                 &disabled_plugin_ids,
@@ -2708,17 +3047,11 @@ impl Session {
             .trusted_guardian_reviewer
     }
 
-    pub(crate) async fn emit_turn_started(&self, turn_context: &TurnContext, task_kind: TaskKind) {
-        if turn_context
-            .extension_data
-            .get::<crate::tasks::HostTurnStarted>()
-            .is_some()
-        {
-            return;
-        }
+    pub(crate) async fn emit_turn_started(&self, turn_context: &TurnContext, turn_kind: TurnKind) {
         let event = TurnStartedEvent {
-            turn_attribution: (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
+            turn_attribution: (turn_kind == TurnKind::Regular).then(|| turn_context.attribution()),
             turn_id: turn_context.sub_id.clone(),
+            client_turn_id: turn_context.client_turn_id.clone(),
             root_turn_id: Some(turn_context.root_turn_id()),
             trace_id: turn_context.trace_id.clone(),
             started_at: turn_context.turn_timing_state.started_at_unix_secs().await,
@@ -2729,9 +3062,24 @@ impl Session {
             .await;
     }
 
-    /// Persist the event to rollout and send it to clients.
-    pub(crate) async fn send_event(&self, turn_context: &TurnContext, mut msg: EventMsg) {
-        if let Some((item_id, started_at_ms)) = msg.command_approval_start() {
+    /// Persist durable events to rollout and send events to clients.
+    pub(crate) async fn send_event(&self, turn_context: &TurnContext, msg: EventMsg) {
+        if let EventMsg::McpToolCallProgress(mut progress) = msg {
+            if self.tx_event.len() >= MCP_PROGRESS_BACKLOG_LIMIT {
+                return;
+            }
+            // Progress is transient. Polling must not wait on history writes.
+            // Inline review forwards the delegate's tool items under the parent turn.
+            progress.turn_id.clone_from(&turn_context.sub_id);
+            self.deliver_event_raw(Event {
+                id: turn_context.sub_id.clone(),
+                msg: EventMsg::McpToolCallProgress(progress),
+            })
+            .await;
+            return;
+        }
+        crate::agent::turn_metrics::record_terminal_event(turn_context, &msg);
+        if let Some((item_id, started_at_ms)) = msg.guardian_command_start() {
             // The client can see the command before execution. Keep its first start
             // for the canonical lifecycle events that will be saved in history.
             turn_context
@@ -2739,30 +3087,35 @@ impl Session {
                 .record_item_started(item_id.to_owned(), started_at_ms)
                 .await;
         }
-        if let EventMsg::TurnComplete(completed) = &msg
+        let mut metadata = if let EventMsg::TurnComplete(completed) = &msg
             && completed.error.is_some()
+            && let Some(rejected) = turn_context.extension_data.remove::<RejectedAudioFileIds>()
         {
+            let file_ids = Arc::unwrap_or_clone(rejected).0;
             self.state
                 .lock()
                 .await
                 .history
-                .record_rejected_file_audio(completed);
-        }
-        if let EventMsg::Error(error) = &mut msg
+                .extend_rejected_audio_file_ids(file_ids.iter().cloned());
+            Some(RolloutEventMetadata {
+                rejected_audio_file_ids: file_ids,
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        apply_mcp_argument_policy(&turn_context.config.features, &msg, &mut metadata);
+        if let EventMsg::Error(error) = &msg
             && error
                 .codex_error_info
                 .as_ref()
                 .is_some_and(CodexErrorInfo::affects_turn_status)
         {
-            let mut terminal_error = turn_context.terminal_error.lock().await;
-            if let Some(previous) = terminal_error.as_ref() {
-                for file_id in &previous.rejected_audio_file_ids {
-                    if !error.rejected_audio_file_ids.contains(file_id) {
-                        error.rejected_audio_file_ids.push(file_id.clone());
-                    }
-                }
-            }
-            terminal_error.replace(error.clone());
+            turn_context
+                .terminal_error
+                .lock()
+                .await
+                .replace(error.clone());
         }
         let legacy_source = msg.clone();
         self.services
@@ -2793,7 +3146,29 @@ impl Session {
                 .analytics_events_client
                 .track_guardian_session_event(self.thread_id, &event);
         }
-        self.send_event_raw(event).await;
+        let timing = &turn_context.turn_timing_state;
+        if let Some(matched) =
+            timing.match_published_assistant_text(&turn_context.sub_id, &legacy_source)
+        {
+            let observation = Box::pin(self.send_event_raw_with_persistence(
+                event,
+                /*persist*/ true,
+                metadata,
+                || matched.capture(timing, self.thread_id, &turn_context.sub_id),
+            ))
+            .await;
+            if let Some(observation) = observation {
+                matched.deliver(observation);
+            }
+        } else {
+            Box::pin(self.send_event_raw_with_persistence(
+                event,
+                /*persist*/ true,
+                metadata,
+                || (),
+            ))
+            .await;
+        }
         self.maybe_publish_terminal_agent_result(turn_context, &legacy_source)
             .await;
         self.maybe_mirror_event_text_to_realtime(&legacy_source)
@@ -2824,7 +3199,7 @@ impl Session {
             return;
         }
 
-        let notify_native_parent = turn_context.multi_agent_version == MultiAgentVersion::V2
+        let notify_native_parent = turn_context.multi_agent_version.uses_v2_runtime()
             && matches!(
                 &turn_context.session_source,
                 SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
@@ -2878,6 +3253,15 @@ impl Session {
         if !is_final(&status) {
             return;
         }
+        // A standalone compaction completes a turn without answering the parent.
+        if matches!(status, AgentStatus::Completed(_))
+            && turn_context
+                .extension_data
+                .get::<StandaloneCompaction>()
+                .is_some()
+        {
+            return;
+        }
 
         let outcome = AgentTurnOutcome {
             thread_id: self.thread_id,
@@ -2893,9 +3277,21 @@ impl Session {
         };
         let host_outcome = if notify_native_parent {
             let host_outcome = reporter.is_some().then(|| outcome.clone());
+            let sampling = &turn_context.turn_metadata_state.sampling;
+            let completed_response_id = match (&outcome.status, turn_context.multi_agent_version) {
+                (AgentStatus::Completed(_), MultiAgentVersion::V2) => {
+                    sampling.completed_response_id()
+                }
+                _ => None,
+            };
             self.services
                 .agent_control
-                .turn_finished(outcome, &self.services.rollout_thread_trace)
+                .turn_finished(
+                    outcome,
+                    turn_context.multi_agent_version,
+                    completed_response_id,
+                    &self.services.rollout_thread_trace,
+                )
                 .await;
             host_outcome
         } else {
@@ -2917,7 +3313,7 @@ impl Session {
                         .register_handoff_stream_item(
                             item.id.clone(),
                             item.phase.clone(),
-                            agent_message_text(item),
+                            item.source_text(),
                         )
                         .await;
                 }
@@ -2968,7 +3364,13 @@ impl Session {
 
     pub(crate) async fn send_event_raw(&self, event: Event) {
         // Keep event persistence out of callers' stack frames.
-        Box::pin(self.send_event_raw_with_persistence(event, /*persist*/ true)).await;
+        Box::pin(self.send_event_raw_with_persistence(
+            event,
+            /*persist*/ true,
+            /*metadata*/ None,
+            || (),
+        ))
+        .await;
     }
 
     /// Delivers an event without creating a local rollout for a thread that has not materialized.
@@ -2981,13 +3383,25 @@ impl Session {
                 true
             }
         };
-        self.send_event_raw_with_persistence(event, persist).await;
+        self.send_event_raw_with_persistence(event, persist, /*metadata*/ None, || ())
+            .await;
     }
 
-    async fn send_event_raw_with_persistence(&self, event: Event, persist: bool) {
-        let flush_guardian_completion = persist
-            && matches!(event.msg, EventMsg::TurnComplete(_))
-            && self.is_private_guardian_reviewer().await;
+    async fn send_event_raw_with_persistence<T>(
+        &self,
+        event: Event,
+        persist: bool,
+        metadata: Option<RolloutEventMetadata>,
+        at_publication: impl FnOnce() -> T,
+    ) -> T {
+        let private_completion = match &event.msg {
+            EventMsg::TurnComplete(completion)
+                if persist && self.is_private_guardian_reviewer().await =>
+            {
+                Some(completion)
+            }
+            _ => None,
+        };
         // Keep realtime reduction, canonical append, and delivery in the same order.
         // This lock must not acquire SessionState or ActiveTurn: event producers can
         // already hold those locks. Host presentation policies are synchronous.
@@ -3015,10 +3429,13 @@ impl Session {
             warn!("failed to persist realtime history: {error}");
         }
         // Persist the event into rollout storage; the store applies its persistence policy.
-        if persist {
-            let rollout_items = vec![RolloutItem::EventMsg(event.msg.clone())];
-            self.persist_rollout_items(&rollout_items).await;
-        }
+        let appended = persist
+            && self
+                .persist_rollout_items(&[RolloutItem::EventMsg {
+                    event: event.msg.clone(),
+                    metadata,
+                }])
+                .await;
         self.services
             .rollout_thread_trace
             .record_protocol_event(&event.msg);
@@ -3027,15 +3444,56 @@ impl Session {
         {
             warn!("failed to persist realtime history: {error}");
         }
-        // Save the completed review and its terminal event together before the parent sees
-        // the decision. Turn completion skips its separate before/after barriers for this case.
-        if flush_guardian_completion && let Err(err) = self.flush_rollout().await {
-            warn!("failed to flush completed Guardian review: {err}");
+        if let Some(completion) = private_completion
+            && let Some(thread) = self.live_thread()
+        {
+            let started = std::time::Instant::now();
+            // Bound the wait for queue space, including any deferred metadata. Dropping
+            // the request before flushing leaves accepted writes with the ordered writer.
+            const ADMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+            let (accepted, path) = if appended
+                && completion.error.is_none()
+                && !self.services.thread_store.as_any().is::<LocalThreadStore>()
+            {
+                match tokio::time::timeout(
+                    ADMISSION_TIMEOUT,
+                    thread.persist(PersistContext::PrivateGuardianCompletion),
+                )
+                .await
+                {
+                    Ok(Ok(())) => (true, "background_request_accepted"),
+                    Ok(Err(err)) => {
+                        warn!("failed to checkpoint completed Guardian review: {err}");
+                        (false, "fallback_flush")
+                    }
+                    Err(_) => (false, "timeout_flush"),
+                }
+            } else {
+                // A full local flush also applies deferred SQLite metadata on NFS.
+                (false, "flush")
+            };
+            if !accepted && let Err(err) = thread.flush().await {
+                warn!("failed to flush completed Guardian review: {err}");
+            }
+            let elapsed = started.elapsed();
+            tracing::Span::current().record("codex.turn.guardian_completion", path);
+            if let Some(metrics) = codex_otel::global() {
+                let _ = metrics.record_duration_seconds_with_description(
+                    "codex.guardian.completion_wait_seconds",
+                    "Time waiting for a private Guardian checkpoint or flush before delivery.",
+                    elapsed,
+                    &[("path", path)],
+                );
+            }
         }
+        // Freeze timing after awaited preparation. Host predicates and observers
+        // run in the caller, outside both the history and timing locks.
+        let captured = at_publication();
         self.deliver_event_raw(event).await;
+        captured
     }
 
-    async fn deliver_event_raw(&self, event: Event) {
+    pub(crate) async fn deliver_event_raw(&self, event: Event) {
         if let Some(parent_tx) = self.parent_observer_event_tx.get() {
             let forwarded = match &event.msg {
                 EventMsg::RawResponseItem(item) => {
@@ -3070,38 +3528,29 @@ impl Session {
     }
 
     pub(crate) async fn emit_turn_item_started(&self, turn_context: &TurnContext, item: &TurnItem) {
-        if matches!(
-            item,
-            TurnItem::WebSearch(_)
-                | TurnItem::Extension(codex_extension_items::ExtensionItem::WebSearch(_))
-        ) && let Some(usage) = turn_context
-            .extension_data
-            .get::<crate::model_search::SearchTurnUsage>()
-        {
-            // This turn selected Search MCP. Pin native only when a fallback call starts.
-            crate::model_search::SearchOwner::admit(
-                &self.services.thread_extension_data,
-                codex_protocol::openai_models::WebSearchProvider::Standalone,
-            );
-            usage.record(
-                turn_context,
-                codex_protocol::openai_models::WebSearchProvider::Standalone,
-            );
-        }
+        let event = self
+            .prepare_item_started(turn_context, item.clone(), now_unix_timestamp_ms())
+            .await;
+        self.send_event(turn_context, EventMsg::ItemStarted(event))
+            .await;
+    }
+
+    async fn prepare_item_started(
+        &self,
+        turn_context: &TurnContext,
+        item: TurnItem,
+        started_at_ms: i64,
+    ) -> ItemStartedEvent {
         let started_at_ms = turn_context
             .turn_timing_state
-            .record_item_started(item.id(), now_unix_timestamp_ms())
+            .record_item_started(item.id(), started_at_ms)
             .await;
-        self.send_event(
-            turn_context,
-            EventMsg::ItemStarted(ItemStartedEvent {
-                thread_id: self.thread_id,
-                turn_id: turn_context.sub_id.clone(),
-                item: item.clone(),
-                started_at_ms,
-            }),
-        )
-        .await;
+        ItemStartedEvent {
+            thread_id: self.thread_id,
+            turn_id: turn_context.sub_id.clone(),
+            item,
+            started_at_ms,
+        }
     }
 
     pub(crate) async fn emit_turn_item_completed(
@@ -3114,6 +3563,7 @@ impl Session {
             item,
             /*content_token_count*/ None,
             /*user_input_extension_data*/ None,
+            /*rendering*/ None,
         )
         .await;
     }
@@ -3124,7 +3574,36 @@ impl Session {
         item: TurnItem,
         content_token_count: Option<u64>,
         user_input_extension_data: Option<&BTreeMap<String, Value>>,
+        rendering: Option<(&AgentMessageRenderer, &CancellationToken)>,
     ) {
+        let mut event = self
+            .prepare_item_completed(
+                turn_context,
+                item,
+                content_token_count,
+                user_input_extension_data,
+            )
+            .await;
+        if let TurnItem::AgentMessage(message) = &mut event.item
+            && let Some((renderer, cancellation)) = rendering
+        {
+            message.rendering = cancellation
+                .run_until_cancelled((renderer.render)(message))
+                .await
+                .flatten()
+                .map(Arc::new);
+        }
+        self.send_event(turn_context, EventMsg::ItemCompleted(event))
+            .await;
+    }
+
+    async fn prepare_item_completed(
+        &self,
+        turn_context: &TurnContext,
+        item: TurnItem,
+        content_token_count: Option<u64>,
+        user_input_extension_data: Option<&BTreeMap<String, Value>>,
+    ) -> ItemCompletedEvent {
         record_turn_ttfm_metric(turn_context, &item).await;
         for contributor in self.services.extensions.turn_lifecycle_contributors() {
             contributor
@@ -3151,18 +3630,14 @@ impl Session {
                 );
                 completed_at_ms
             });
-        self.send_event(
-            turn_context,
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                thread_id: self.thread_id,
-                turn_id: turn_context.sub_id.clone(),
-                item,
-                content_token_count,
-                started_at_ms: Some(started_at_ms),
-                completed_at_ms,
-            }),
-        )
-        .await;
+        ItemCompletedEvent {
+            thread_id: self.thread_id,
+            turn_id: turn_context.sub_id.clone(),
+            item,
+            content_token_count,
+            started_at_ms: Some(started_at_ms),
+            completed_at_ms,
+        }
     }
 
     /// Adds an execpolicy amendment to both the in-memory and on-disk policies so future
@@ -3191,19 +3666,19 @@ impl Session {
         let active = self.active_turn.lock().await;
         active
             .as_ref()
-            .and_then(|turn| turn.task.as_ref())
-            .filter(|task| task.turn_context.sub_id == sub_id)
-            .map(|task| Arc::clone(&task.turn_context))
+            .and_then(ActiveTurn::running)
+            .filter(|running| running.turn_context.sub_id == sub_id)
+            .map(|running| Arc::clone(&running.turn_context))
     }
 
     async fn active_turn_context_and_cancellation_token(
         &self,
     ) -> Option<(Arc<TurnContext>, CancellationToken)> {
         let active = self.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let running = active.as_ref()?.running()?;
         Some((
-            Arc::clone(&task.turn_context),
-            task.cancellation_token.child_token(),
+            Arc::clone(&running.turn_context),
+            running.cancellation_token.child_token(),
         ))
     }
 
@@ -3302,7 +3777,9 @@ impl Session {
                 .features
                 .enabled(Feature::CriticalPathTiming)
         {
-            turn_context.turn_timing_state.invalidate_critical_path();
+            turn_context
+                .turn_timing_state
+                .invalidate_critical_path(&[IncompleteReason::UnattributedUserWait]);
         }
         timing
     }
@@ -3338,9 +3815,9 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
     )]
-    pub async fn request_command_approval(
-        &self,
-        turn_context: &TurnContext,
+    pub(crate) async fn request_command_approval(
+        self: &Arc<Self>,
+        turn_context: &Arc<TurnContext>,
         kind: ExecApprovalKind,
         model_context: ModelInvocationContext,
         call_id: String,
@@ -3354,56 +3831,21 @@ impl Session {
         proposed_execpolicy_amendment: Option<ExecPolicyAmendment>,
         additional_permissions: Option<AdditionalPermissionProfile>,
         available_decisions: Option<Vec<ReviewDecision>>,
-        plugin_attribution_override: Option<PluginCommandAttribution>,
+        command_environment: Option<&TurnEnvironment>,
+        mut command_approval: Option<&mut command_approval::CommandApproval>,
     ) -> ReviewDecision {
         let (network_approval_context, turn_binding) = network_approval.unzip();
         let user_wait_owner = self.user_wait_timing_owner(turn_context, timing_call_id);
-        let _elicitation = self.services.elicitations.register();
-        //  command-level approvals use `call_id`.
-        // `approval_id` identifies subcommand callbacks and stdin writes.
+        let elicitations = &self.services.elicitations;
+        let _delivery = elicitations.tool_results.register();
+        let pause_timeouts = || elicitations.command_timeouts.register();
+        // An approval for a running process (e.g. network access) can block it
+        // throughout the request. A proposed command only needs the prompt's pause.
+        let proposing_command = command_approval.is_some();
+        let _execution_pause = (!proposing_command).then(pause_timeouts);
+        // Retries, managed approvals, subcommands and stdin writes use a
+        // separate callback ID while retaining the command's call ID.
         let effective_approval_id = approval_id.clone().unwrap_or_else(|| call_id.clone());
-        // Add the tx_approve callback to the map before sending the request.
-        let (tx_approve, rx_approve) = oneshot::channel();
-        let (prev_entry, _network_prompt) = {
-            let mut active = self.active_turn.lock().await;
-            // The proxy reviews with the active turn's settings. A sandbox retry
-            // keeps its originating step's settings even after a background cell yields.
-            if let Some(binding) = turn_binding
-                && active
-                    .as_ref()
-                    .and_then(|turn| turn.task.as_ref())
-                    .is_none_or(|task| {
-                        binding == NetworkApprovalTurn::Originating
-                            && task.turn_context.sub_id != turn_context.sub_id
-                    })
-            {
-                return ReviewDecision::Abort;
-            }
-            match active.as_mut() {
-                Some(at) => {
-                    let mut ts = at.turn_state.lock().await;
-                    let prev = ts.insert_pending_approval(
-                        effective_approval_id.clone(),
-                        tx_approve,
-                        kind,
-                        turn_context.sub_id.clone(),
-                    );
-                    let prompt = network_approval_context.as_ref().map(|_| {
-                        ts.track_network_prompt(
-                            &self.tx_event,
-                            &turn_context.sub_id,
-                            &effective_approval_id,
-                        )
-                    });
-                    (prev, prompt)
-                }
-                None => (None, None),
-            }
-        };
-        if prev_entry.is_some() {
-            warn!("Overwriting existing pending approval for call_id: {effective_approval_id}");
-        }
-
         let parsed_cmd = parse_command(&command);
         let proposed_network_policy_amendments = network_approval_context.as_ref().map(|context| {
             vec![
@@ -3425,16 +3867,22 @@ impl Session {
                 additional_permissions.as_ref(),
             )
         });
-        let plugin_attribution = plugin_attribution_override.or_else(|| {
+        let plugin_attribution = if let Some(environment) =
+            command_environment.filter(|env| env.environment().is_remote())
+        {
+            turn_context
+                .plugin_attribution_for_remote_approval(&command, &cwd, environment)
+                .await
+        } else {
             cwd.to_abs_path()
                 .ok()
                 .and_then(|cwd| turn_context.plugin_attribution_for_command(&command, &cwd))
-        });
+        };
         let (plugin_id, script_path) = plugin_attribution
             .as_ref()
             .map(PluginCommandAttribution::serialized_fields)
             .unzip();
-        let event = EventMsg::ExecApprovalRequest(ExecApprovalRequestEvent {
+        let request = ExecApprovalRequestEvent {
             model_context: Some(model_context),
             kind,
             call_id,
@@ -3445,7 +3893,7 @@ impl Session {
             environment_id,
             started_at_ms: now_unix_timestamp_ms(),
             command,
-            cwd: cwd.into(),
+            cwd: cwd.clone().into(),
             reason,
             network_approval_context,
             proposed_execpolicy_amendment,
@@ -3453,10 +3901,98 @@ impl Session {
             additional_permissions,
             available_decisions: Some(available_decisions),
             parsed_cmd,
-        });
+        };
+        // The pending approval owns the proposal during review. An accepted
+        // reply transfers it back to the invocation for setup and sandbox retries.
+        let mut command = command_approval
+            .as_deref_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let serving_turn = if proposing_command && request.starts_command() {
+            let Some(state) = self
+                .active_turn
+                .lock()
+                .await
+                .as_ref()
+                .map(|turn| Arc::clone(&turn.turn_state))
+            else {
+                return ReviewDecision::Abort;
+            };
+            if command
+                .start(self, turn_context, &request, cwd)
+                .await
+                .is_err()
+            {
+                return ReviewDecision::Abort;
+            }
+            Some(state)
+        } else {
+            None
+        };
+        // Add the tx_approve callback to the map before sending the request.
+        let (tx_approve, rx_approve) = oneshot::channel();
+        let (prev_entry, mut prompt) = {
+            let mut active = self.active_turn.lock().await;
+            // The proxy reviews with the active turn's settings. A sandbox retry
+            // keeps its originating step's settings even after a background cell yields.
+            if let Some(binding) = turn_binding
+                && active
+                    .as_ref()
+                    .and_then(ActiveTurn::running)
+                    .is_none_or(|running| {
+                        binding == NetworkApprovalTurn::Originating
+                            && !running.turn_context.same_execution(turn_context)
+                    })
+            {
+                return ReviewDecision::Abort;
+            }
+            match active.as_mut() {
+                Some(at) => {
+                    // Publishing item/started can outlive the turn servicing this prompt.
+                    if serving_turn.is_some_and(|state| !Arc::ptr_eq(&state, &at.turn_state)) {
+                        return ReviewDecision::Abort;
+                    }
+                    let mut ts = at.turn_state.lock().await;
+                    let prev = ts.insert_pending_approval(
+                        effective_approval_id.clone(),
+                        PendingApproval {
+                            sender: tx_approve,
+                            kind,
+                            turn_id: turn_context.sub_id.clone(),
+                            execution: Arc::downgrade(&turn_context.extension_data),
+                            command,
+                        },
+                        proposing_command.then(pause_timeouts),
+                    );
+                    let prompt = ts.track_prompt(
+                        request
+                            .network_approval_context
+                            .as_ref()
+                            .map(|_| &self.tx_event),
+                        rx_approve,
+                        &turn_context.sub_id,
+                        &effective_approval_id,
+                    );
+                    (prev, prompt)
+                }
+                // Without an active turn there is no owner to receive a reply.
+                None => return ReviewDecision::Abort,
+            }
+        };
+        if prev_entry.is_some() {
+            warn!("Overwriting existing pending approval for call_id: {effective_approval_id}");
+        }
+
         let _user_wait = self.start_user_wait_timing(turn_context, user_wait_owner.as_deref());
-        self.send_event(turn_context, event).await;
-        rx_approve.await.unwrap_or(ReviewDecision::Abort)
+        self.send_event(turn_context, EventMsg::ExecApprovalRequest(request))
+            .await;
+        let Ok((decision, command)) = (&mut prompt.reply).await else {
+            return ReviewDecision::Abort;
+        };
+        if let Some(owner) = command_approval {
+            *owner = command;
+        }
+        decision
     }
 
     #[expect(
@@ -3467,7 +4003,8 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         call_id: String,
-        changes: HashMap<PathBuf, FileChange>,
+        changes: HashMap<String, FileChange>,
+        environment_cwd: Option<codex_utils_path_uri::RegisteredPath>,
         reason: Option<String>,
         grant_root: Option<PathBuf>,
     ) -> ReviewDecision {
@@ -3483,9 +4020,14 @@ impl Session {
                     let mut ts = at.turn_state.lock().await;
                     ts.insert_pending_approval(
                         approval_id.clone(),
-                        tx_approve,
-                        ExecApprovalKind::Command,
-                        turn_context.sub_id.clone(),
+                        PendingApproval {
+                            sender: tx_approve,
+                            kind: ExecApprovalKind::Command,
+                            turn_id: turn_context.sub_id.clone(),
+                            execution: Arc::downgrade(&turn_context.extension_data),
+                            command: Default::default(),
+                        },
+                        /*timeout_pause*/ None,
                     )
                 }
                 None => None,
@@ -3500,18 +4042,18 @@ impl Session {
             turn_id: turn_context.sub_id.clone(),
             started_at_ms: now_unix_timestamp_ms(),
             changes,
+            environment_cwd,
             reason,
             grant_root,
         });
         let _user_wait = self.start_user_wait_timing(turn_context, user_wait_owner.as_deref());
         self.send_event(turn_context, event).await;
-        rx_approve.await.unwrap_or(ReviewDecision::Abort)
+        rx_approve
+            .await
+            .map(|(decision, _)| decision)
+            .unwrap_or(ReviewDecision::Abort)
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
     pub(crate) async fn request_permissions_for_environment(
         self: &Arc<Self>,
         step_context: &Arc<StepContext>,
@@ -3630,31 +4172,24 @@ impl Session {
         }
 
         let _elicitation = self.services.elicitations.register();
-        let (tx_response, rx_response) = oneshot::channel();
-        let prev_entry = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    let mut ts = at.turn_state.lock().await;
-                    ts.insert_pending_request_permissions(
-                        call_id.clone(),
-                        PendingRequestPermissions {
-                            tx_response,
-                            requested_permissions: requested_permissions.clone(),
-                            environment: environment.clone(),
-                            turn_context: Arc::clone(turn_context),
-                        },
-                    )
-                }
-                None => None,
-            }
-        };
-        if prev_entry.is_some() {
-            warn!("Overwriting existing pending request_permissions for call_id: {call_id}");
-        }
+        let registration = self
+            .active_turn
+            .lock()
+            .await
+            .as_ref()?
+            .prompts
+            .permissions
+            .register(|tx_response| PendingRequestPermissions {
+                tx_response,
+                cancellation: cancellation_token.clone(),
+                requested_permissions: requested_permissions.clone(),
+                environment: environment.clone(),
+                turn_context: Arc::clone(turn_context),
+            });
 
         let event = EventMsg::RequestPermissions(RequestPermissionsEvent {
-            call_id: call_id.clone(),
+            reply_id: Some(registration.id),
+            call_id,
             turn_id: turn_context.sub_id.clone(),
             environment_id: Some(environment.selection.environment_id.clone()),
             started_at_ms: now_unix_timestamp_ms(),
@@ -3663,143 +4198,123 @@ impl Session {
             cwd: Some(cwd.clone().into()),
         });
         let _user_wait = self.start_user_wait_timing(turn_context, user_wait_owner.as_deref());
-        self.send_event(turn_context.as_ref(), event).await;
+        self.send_event(turn_context, event).await;
         tokio::select! {
             biased;
-            _ = cancellation_token.cancelled() => {
-                drop(_user_wait);
-                let mut active = self.active_turn.lock().await;
-                if let Some(at) = active.as_mut() {
-                    let mut ts = at.turn_state.lock().await;
-                    let _ = ts.remove_pending_request_permissions(&call_id);
-                }
-                None
-            }
-            response = rx_response => response.ok(),
+            _ = cancellation_token.cancelled() => None,
+            response = registration.recv(self, |p| &p.permissions) => response,
         }
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
     pub(crate) async fn request_user_input(
         &self,
         turn_context: &TurnContext,
         call_id: String,
         args: RequestUserInputArgs,
-    ) -> Option<AcceptedUserInputResponse> {
-        let user_wait_owner = self.user_wait_timing_owner(turn_context, Some(&call_id));
-        let _elicitation = self.services.elicitations.register();
-        let sub_id = turn_context.sub_id.clone();
-        let (tx_response, rx_response) = oneshot::channel();
-        let event_id = sub_id.clone();
-        let prev_entry = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    let mut ts = at.turn_state.lock().await;
-                    ts.insert_pending_user_input(sub_id, tx_response)
-                }
-                None => None,
-            }
-        };
-        if prev_entry.is_some() {
-            warn!("Overwriting existing pending user input for sub_id: {event_id}");
-        }
+    ) -> Option<RequestUserInputResponse> {
+        self.prompt_user(turn_context, call_id, args, /*verify*/ false)
+            .await
+    }
 
-        let event = EventMsg::RequestUserInput(RequestUserInputEvent {
+    pub(crate) async fn prompt_user(
+        &self,
+        turn_context: &TurnContext,
+        call_id: String,
+        args: RequestUserInputArgs,
+        verify: bool,
+    ) -> Option<RequestUserInputResponse> {
+        let user_wait_owner = self.user_wait_timing_owner(turn_context, Some(&call_id));
+        let elicitation = self.services.elicitations.register();
+        let mut prompt = RequestUserInputEvent {
+            reply_id: None,
             call_id,
             turn_id: turn_context.sub_id.clone(),
             questions: args.questions,
             is_blocking: args.is_blocking,
             auto_resolution_ms: args.auto_resolution_ms,
-        });
+        };
+        // Roots that preserve review evidence verify the answer before the tool resumes.
+        let mut verify_on_return = verify.then(|| prompt.clone());
+        let verify_on_accept = verify_on_return.take_if(|_| self.preserve_review_writes);
+        let registration = self
+            .active_turn
+            .lock()
+            .await
+            .as_ref()?
+            .prompts
+            .questions
+            .register(|tx_response| PendingUserInput {
+                tx_response,
+                verify_on_accept,
+            });
+
         turn_context
             .turn_metadata_state
             .mark_user_input_requested_during_turn();
-        let _user_wait = self.start_user_wait_timing(turn_context, user_wait_owner.as_deref());
-        self.send_event(turn_context, event).await;
-        rx_response.await.ok()
+        let user_wait = self.start_user_wait_timing(turn_context, user_wait_owner.as_deref());
+        prompt.reply_id = Some(registration.id);
+        self.send_event(turn_context, EventMsg::RequestUserInput(prompt))
+            .await;
+        let mut accepted = registration.recv(self, |p| &p.questions).await?;
+        drop(user_wait);
+        drop(elicitation);
+        if let Some(recording) = accepted.recording.take() {
+            let _ = recording.await;
+        } else if let Some(event) = accepted.verified_answer(verify_on_return) {
+            self.record_retained_context(event).await;
+        }
+        Some(accepted.response)
     }
 
     #[expect(
         clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
+        reason = "reserve answer order before releasing admission"
     )]
-    pub async fn notify_user_input_response(
-        &self,
-        sub_id: &str,
-        response: RequestUserInputResponse,
-    ) {
-        let entry = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    let sender = at.turn_state.lock().await.remove_pending_user_input(sub_id);
-                    match sender {
-                        Some(sender) => Some((sender, self.reserve_user_input_order().await)),
-                        None => None,
-                    }
-                }
-                None => None,
-            }
+    pub(crate) async fn answer_question(&self, id: Uuid, response: RequestUserInputResponse) {
+        let (pending, acceptance_order) = {
+            let active = self.active_turn.lock().await;
+            let Some(pending) = active
+                .as_ref()
+                .and_then(|turn| turn.prompts.questions.take(id))
+            else {
+                return;
+            };
+            (pending, self.reserve_user_input_order().await)
         };
-        match entry {
-            Some((tx_response, acceptance_order)) => {
-                tx_response
-                    .send(AcceptedUserInputResponse {
-                        response,
-                        acceptance_order,
-                    })
-                    .ok();
-            }
-            None => {
-                warn!("No pending user input found for sub_id: {sub_id}");
-            }
+        let mut accepted = AcceptedUserInputResponse {
+            response,
+            acceptance_order,
+            recording: None,
+        };
+        // Publish the answer before waking the cancellable tool waiter.
+        if let Some(event) = accepted.verified_answer(pending.verify_on_accept) {
+            accepted.recording = self.start_retained_context(event).await;
         }
+        let _ = pending.tx_response.send(accepted);
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
-    pub async fn notify_request_permissions_response(
-        &self,
-        call_id: &str,
-        response: RequestPermissionsResponse,
-    ) {
-        let entry = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    let mut ts = at.turn_state.lock().await;
-                    ts.remove_pending_request_permissions(call_id)
-                }
-                None => None,
-            }
-        };
-        match entry {
-            Some(entry) => {
-                let sandbox_context = entry
-                    .environment
-                    .sandbox_context(/*additional_permissions*/ None);
-                let response = Self::normalize_request_permissions_response(
-                    entry.requested_permissions,
-                    response,
-                    &sandbox_context.policy_context(),
-                );
-                self.record_granted_request_permissions_for_turn(
-                    &response,
-                    &entry.environment.selection.environment_id,
-                    &entry.turn_context,
-                );
-                entry.tx_response.send(response).ok();
-            }
-            None => {
-                warn!("No pending request_permissions found for call_id: {call_id}");
-            }
-        }
+    async fn answer_permissions(&self, id: Uuid, response: RequestPermissionsResponse) {
+        let entry = self
+            .active_turn
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|turn| turn.prompts.take_permissions(id));
+        let Some(entry) = entry else { return };
+        let sandbox_context = entry
+            .environment
+            .sandbox_context(/*additional_permissions*/ None);
+        let response = Self::normalize_request_permissions_response(
+            entry.requested_permissions,
+            response,
+            &sandbox_context.policy_context(),
+        );
+        self.record_granted_request_permissions_for_turn(
+            &response,
+            &entry.environment.selection.environment_id,
+            &entry.turn_context,
+        );
+        let _ = entry.tx_response.send(response);
     }
 
     fn normalize_request_permissions_response(
@@ -3869,9 +4384,9 @@ impl Session {
     )> {
         let active = self.active_turn.lock().await;
         let active = active.as_ref()?;
-        let task = active.task.as_ref()?;
-        let turn_context = Arc::clone(&task.turn_context);
-        let settings = turn_context.next_step_settings.load_full();
+        let running = active.running()?;
+        let turn_context = Arc::clone(&running.turn_context);
+        let settings = turn_context.next_step_settings();
         let strict_auto_review = turn_context.strict_auto_review_enabled();
         let environments = self.services.turn_environments.snapshot_now();
         Some((turn_context, settings, environments, strict_auto_review))
@@ -3881,7 +4396,11 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
     )]
-    pub async fn notify_dynamic_tool_response(&self, call_id: &str, response: DynamicToolResponse) {
+    pub async fn notify_dynamic_tool_response(
+        &self,
+        call_id: &str,
+        response: DynamicToolCallResult,
+    ) {
         let entry = {
             let mut active = self.active_turn.lock().await;
             match active.as_mut() {
@@ -3910,26 +4429,27 @@ impl Session {
         &self,
         approval_id: &str,
         expected_turn_id: Option<&str>,
-    ) -> Option<(PendingApproval, Option<String>)> {
+    ) -> Option<(PendingApproval, Option<Arc<TurnContext>>)> {
         let active = self.active_turn.lock().await;
         let turn = active.as_ref()?;
-        // A live Cancel interrupts the turn servicing the prompt, which can differ from its origin.
-        let turn_id = turn.task.as_ref().map(|task| &task.turn_context.sub_id);
         let pending = turn
-            .turn_state
-            .lock()
-            .await
-            .remove_pending_approval(approval_id, expected_turn_id)?;
-        (!pending.sender.is_closed()).then(|| (pending, turn_id.cloned()))
+            .take_pending_approval(approval_id, expected_turn_id)
+            .await?;
+        // A live Cancel interrupts the turn servicing the prompt, which can differ from its origin.
+        let serving = turn
+            .running()
+            .map(|running| Arc::clone(&running.turn_context));
+        Some((pending, serving))
     }
 
     pub async fn notify_approval(&self, approval_id: &str, decision: ReviewDecision) {
-        if let Some((pending, _)) = self
+        if let Some((mut pending, _)) = self
             .take_pending_approval(approval_id, /*expected_turn_id*/ None)
             .await
         {
             let decision = pending.validate(decision);
-            let _ = pending.sender.send(decision);
+            pending.resolve_command(&decision).await;
+            pending.reply(decision);
         } else {
             warn!("No pending approval found for call_id: {approval_id}");
         }
@@ -3955,8 +4475,20 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         model_info: &ModelInfo,
-        mut items: Vec<ResponseItemEnvelope>,
+        items: Vec<ResponseItemEnvelope>,
     ) -> (Vec<ResponseItemEnvelope>, Vec<ImagePreparationMetadata>) {
+        self.prepare_history_media(turn_context, model_info, items, HistorySource::Internal)
+            .await
+    }
+
+    async fn prepare_history_media(
+        &self,
+        turn_context: &TurnContext,
+        model_info: &ModelInfo,
+        mut items: Vec<ResponseItemEnvelope>,
+        source: HistorySource<'_>,
+    ) -> (Vec<ResponseItemEnvelope>, Vec<ImagePreparationMetadata>) {
+        let thread_id = self.thread_id.to_string();
         let image_mode = ImagePreparationMode::for_model(&turn_context.config.features, model_info);
         let resize_notices = if turn_context
             .config
@@ -3969,7 +4501,7 @@ impl Session {
         };
         // Keep nested image-upload futures out of every caller's future frame.
         let image_preparations = Box::pin(prepare_image_response_items(
-            &self.thread_id.to_string(),
+            &thread_id,
             turn_context.config.ephemeral,
             &mut items,
             image_mode,
@@ -3977,25 +4509,24 @@ impl Session {
             self.services.image_store.as_ref(),
         ))
         .await;
-        let file_backed = turn_context
-            .config
-            .features
-            .enabled(Feature::FileBackedToolAudio);
-        if file_backed {
-            Box::pin(file_audio::prepare_new_items(
-                &mut items,
-                self.services.image_store.as_ref(),
-                &self.thread_id.to_string(),
-                turn_context.config.ephemeral,
-                with_serialization_allowance(model_info.truncation_policy.into()).token_budget(),
-            ))
-            .await;
-        }
+        let budget =
+            with_serialization_allowance(model_info.truncation_policy.into()).token_budget();
         for envelope in &mut items {
-            let item = &mut envelope.item;
-            if !file_backed {
-                prepare_audio_response_items(std::slice::from_mut(item));
+            if matches!(
+                envelope.item,
+                ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. }
+            ) && envelope.item.audio_parts().next().is_some()
+            {
+                let cancellation = match source {
+                    HistorySource::Tool(token) => token.clone(),
+                    _ => turn_context.input_audio_cancellation(),
+                };
+                self.prepare_tool_audio(turn_context, envelope, &cancellation, &thread_id, budget)
+                    .await;
+            } else if !matches!(source, HistorySource::Client) || !envelope.item.is_user_message() {
+                prepare_audio_response_items(std::slice::from_mut(&mut envelope.item));
             }
+            let item = &mut envelope.item;
             // Most response items get their passthrough turn ID at the durable history boundary.
             Self::stamp_response_item_for_history(item, &turn_context.sub_id);
             self.assign_missing_response_item_id(item);
@@ -4004,52 +4535,35 @@ impl Session {
     }
 
     pub(crate) fn assign_missing_response_item_id(&self, item: &mut ResponseItem) {
-        assign_missing_item_id(item, &self.item_id_generator);
+        assign_missing_item_id(item, &self.context_ids);
     }
 
-    pub(crate) fn response_item_from_user_input(&self, input: Vec<UserInput>) -> ResponseItem {
-        self.response_item_from_user_input_with_image_positions(input, &mut HashMap::new())
+    pub(crate) fn response_item_from_user_input(
+        &self,
+        input: &[ResolvedUserInput],
+    ) -> ResponseItem {
+        Self::response_item_from_user_input_with_image_positions(input).0
     }
 
     fn response_item_from_user_input_with_image_positions(
-        &self,
-        input: Vec<UserInput>,
-        user_image_content_indices: &mut HashMap<usize, usize>,
-    ) -> ResponseItem {
-        let mut item = ResponseItem::from(ResponseInputItem::from_user_input(
-            input,
-            LocalImagePreparation::Defer,
-            user_image_content_indices,
-        ));
+        input: &[ResolvedUserInput],
+    ) -> (ResponseItem, HashMap<usize, usize>) {
+        let (message, mapping) =
+            ResolvedUserInput::into_message(input, LocalImagePreparation::Defer);
+        let mut item = ResponseItem::from(message);
         if let ResponseItem::Message {
-            content,
             internal_chat_message_metadata_passthrough,
             ..
         } = &mut item
         {
-            let content_item_kinds = content
-                .iter()
-                .map(|content| {
-                    ContentItemKind(
-                        match content {
-                            ContentItem::InputText { .. } | ContentItem::OutputText { .. } => {
-                                "user.text"
-                            }
-                            ContentItem::InputImage { .. } => "user.image",
-                            ContentItem::InputAudio { .. } => "user.audio",
-                        }
-                        .to_string(),
-                    )
-                })
-                .collect();
             *internal_chat_message_metadata_passthrough =
                 Some(InternalChatMessageMetadataPassthrough {
-                    content_item_kinds: Some(content_item_kinds),
-                    content_item_metadata: Some(vec![ContentItemMetadata::user(); content.len()]),
+                    content_item_kinds: Some(mapping.kinds),
+                    content_item_metadata: Some(mapping.sources),
                     ..Default::default()
                 });
         }
-        item
+        (item, mapping.image_positions)
     }
 
     /// Appends to history, persists the prepared items, then notifies raw-item observers.
@@ -4076,17 +4590,39 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         model_info: &ModelInfo,
+        items: Vec<ResponseItemEnvelope>,
+        image_preparations: Vec<ImagePreparationMetadata>,
+    ) -> u64 {
+        // Ordinary history persistence retains its existing best-effort behavior.
+        self.record_prepared_items(
+            turn_context,
+            model_info,
+            items,
+            image_preparations,
+            /*durable*/ None,
+            /*origin*/ None,
+        )
+        .await
+        .unwrap_or_default()
+    }
+
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "a durable realtime admission must publish history atomically with respect to other history writers"
+    )]
+    async fn record_prepared_items(
+        &self,
+        turn_context: &TurnContext,
+        model_info: &ModelInfo,
         mut items: Vec<ResponseItemEnvelope>,
         image_preparations: Vec<ImagePreparationMetadata>,
-    ) {
+        durable: Option<DurableRecord<'_>>,
+        origin: Option<InputOrigin>,
+    ) -> std::io::Result<u64> {
         // Save the originating history budget for replay.
         // Preserve any existing tool-specific override.
         let policy: codex_utils_output_truncation::TruncationPolicy =
             model_info.truncation_policy.into();
-        crate::model_search::SearchOwner::checkpoint(
-            &self.services.thread_extension_data,
-            &mut items,
-        );
         for envelope in &mut items {
             if matches!(
                 envelope.item,
@@ -4099,41 +4635,36 @@ impl Session {
                     .get_or_insert_with(|| with_serialization_allowance(policy).token_budget());
             }
         }
-        // Last-N-turn forks retain a suffix starting at a user turn boundary. Repeat the
-        // cumulative checkpoint there so the suffix remains self-contained even when the fork
-        // happens mid-turn; dirty checkpoints preserve new sources between boundaries.
-        let force_mcp_checkpoint = items
+        let has_user_turn_boundary = items
             .iter()
             .any(|envelope| crate::context_manager::is_user_turn_boundary(&envelope.item));
-        let mcp_revision = self
-            .services
-            .executed_tool_calls
-            .mcp_attribution_checkpoint(force_mcp_checkpoint)
-            .and_then(|(attribution, revision)| {
-                let first_persisted = items
-                    .iter()
-                    .position(|envelope| should_persist_response_item(&envelope.item))?;
-                for (index, envelope) in items.iter_mut().enumerate() {
-                    // Rollout batches may be partially written. Checkpoint the first persisted
-                    // item, and repeat the checkpoint at turn boundaries retained by forks.
-                    if index == first_persisted
-                        || crate::context_manager::is_user_turn_boundary(&envelope.item)
-                    {
-                        envelope.metadata.get_or_insert_default().mcp_attribution =
-                            Some(attribution.clone());
-                    }
-                }
-                Some(revision)
-            });
-        let response_items = items
+        // Prepare settings before publishing review evidence so there is no await
+        // between recording the revision and handing the append to the session.
+        let prepare_before_recording = durable.is_some() || self.preserve_review_writes;
+        let mut early_guard = if prepare_before_recording
+            && has_user_turn_boundary
+            && self.reference_context_item().await.is_none()
+        {
+            Some(thread_settings::acquire_owned_persistence_lock(self).await)
+        } else {
+            None
+        };
+        let initial_settings_pending = early_guard.is_some()
+            && self.reference_context_item().await.is_none()
+            && self.state.lock().await.initial_settings_pending();
+        let mut early_settings = if initial_settings_pending {
+            Some(thread_settings::applied_event(self).await)
+        } else {
+            None
+        };
+        let mut response_items = items
             .iter()
             .map(|envelope| envelope.item.clone())
             .collect::<Vec<_>>();
+        let mut review_write = None;
+        let mut pending_handoff = None;
         {
             let mut state = self.state.lock().await;
-            state
-                .current_time_reminder
-                .note_recorded_items(&response_items);
             let pending_orders = turn_context
                 .extension_data
                 .get::<retained_context::PendingAssistantMessageOrders>();
@@ -4167,13 +4698,78 @@ impl Session {
                         });
                 }
             }
+            if let Some(DurableRecord::RealtimeHandoff(prepared)) = durable {
+                let envelope = if let Some(cached) = &prepared.cached_envelope {
+                    cached.clone()
+                } else {
+                    let [envelope] = items.as_slice() else {
+                        return Err(std::io::Error::other(
+                            "realtime admission must contain one input",
+                        ));
+                    };
+                    envelope.clone()
+                };
+                let (envelope, guard) = self
+                    .record_realtime_handoff_input(
+                        &mut state,
+                        &turn_context.sub_id,
+                        envelope,
+                        prepared,
+                        early_settings.take(),
+                        policy,
+                    )
+                    .await?;
+                pending_handoff = Some((prepared, guard));
+                response_items = vec![envelope.item.clone()];
+                items = vec![envelope];
+            } else if matches!(&durable, Some(DurableRecord::RealtimeChunk)) {
+                let [envelope] = items.as_slice() else {
+                    return Err(std::io::Error::other(
+                        "realtime chunk must contain one input",
+                    ));
+                };
+                let envelope = self
+                    .record_realtime_chunk_input(
+                        &mut state,
+                        envelope.clone(),
+                        early_settings.take(),
+                        policy,
+                    )
+                    .await?;
+                response_items = vec![envelope.item];
+            } else {
+                state
+                    .pending_audio_duration_ids
+                    .extend(file_audio::file_ids(&items).cloned());
+                let ((), token) = self.record_review_evidence(&mut state.history, |history| {
+                    history.record_annotated_items(&mut items, policy);
+                });
+                // Injected mail bypasses native delivery, so it has no source response ID.
+                let hosted = turn_context.config.multi_agent_v2.disable_native_tools;
+                if (hosted || turn_context.multi_agent_version.uses_v2_runtime())
+                    && !self.services.executed_tool_calls.captures_result_bodies()
+                {
+                    let recipient =
+                        (!hosted).then_some(turn_context.turn_metadata_state.agent_name.as_str());
+                    state.pending_reports.record_unknown(&items, recipient);
+                }
+                review_write = token;
+            }
+            if let Some(origin) = origin {
+                origin.record(turn_context);
+            }
+            if initial_settings_pending {
+                state.take_initial_settings_pending();
+            }
             state
-                .pending_audio_duration_ids
-                .extend(file_audio::file_ids(&items).cloned());
-            state
-                .history
-                .record_annotated_items(&mut items, model_info.truncation_policy.into());
+                .current_time_reminder
+                .note_recorded_items(&response_items);
         }
+        let recorded_through = items
+            .iter()
+            .filter_map(|item| item.metadata.as_ref()?.history_sequence)
+            .max()
+            .unwrap_or_default();
         for image in image_preparations {
             self.services
                 .analytics_events_client
@@ -4182,32 +4778,43 @@ impl Session {
                     metadata: image,
                 });
         }
-        let settings_guard =
-            if force_mcp_checkpoint && self.reference_context_item().await.is_none() {
+        if let Some((prepared, guard)) = pending_handoff {
+            self.finish_realtime_handoff(prepared, &items[0], guard)
+                .await;
+        } else if !matches!(&durable, Some(DurableRecord::RealtimeChunk)) {
+            let settings_guard = if !prepare_before_recording
+                && has_user_turn_boundary
+                && self.reference_context_item().await.is_none()
+            {
                 Some(thread_settings::acquire_persistence_lock(self).await)
             } else {
                 None
             };
-        let initial_settings = if settings_guard.is_some()
-            && self.reference_context_item().await.is_none()
-            && self.state.lock().await.take_initial_settings_pending()
-        {
-            Some(thread_settings::applied_event(self).await)
-        } else {
-            None
-        };
-        let rollout_items = initial_settings
-            .into_iter()
-            .map(RolloutItem::EventMsg)
-            .chain(items.into_iter().map(RolloutItem::ResponseItem))
-            .collect::<Vec<_>>();
-        let persisted = self.persist_rollout_items(&rollout_items).await;
-        drop(settings_guard);
-        if persisted && let Some(revision) = mcp_revision {
-            self.services
-                .executed_tool_calls
-                .mark_mcp_attribution_persisted(revision);
+            let initial_settings = if settings_guard.is_some()
+                && self.reference_context_item().await.is_none()
+                && self.state.lock().await.take_initial_settings_pending()
+            {
+                Some(thread_settings::applied_event(self).await)
+            } else {
+                early_settings
+            };
+            let rollout_items = initial_settings
+                .into_iter()
+                .map(RolloutItem::EventMsg)
+                .chain(items.into_iter().map(RolloutItem::ResponseItem))
+                .collect::<Vec<_>>();
+            if let Some(write) = review_write {
+                if let Some(recording) =
+                    self.start_review_write(rollout_items, write, early_guard.take())
+                {
+                    let _ = recording.await;
+                }
+            } else {
+                self.persist_rollout_items(&rollout_items).await;
+            }
+            drop(settings_guard);
         }
+        drop(early_guard);
         if turn_context.config.memories.disable_on_external_context
             && let Some(item) = response_items
                 .iter()
@@ -4215,8 +4822,9 @@ impl Session {
         {
             mark_thread_memory_mode_polluted_if_external_context(self, turn_context, item).await;
         }
-        self.send_raw_response_items(turn_context, &response_items)
+        self.send_raw_response_items(&turn_context.sub_id, &response_items)
             .await;
+        Ok(recorded_through)
     }
 
     pub(crate) async fn record_step_world_state_if_changed(
@@ -4241,6 +4849,16 @@ impl Session {
                 .await;
         }
 
+        self.commit_world_state(world_state_snapshot, world_state_item)
+            .await;
+        Ok(Self::share_step_context(step_context, world_state))
+    }
+
+    async fn commit_world_state(
+        &self,
+        world_state_snapshot: WorldStateSnapshot,
+        world_state_item: Option<WorldStateItem>,
+    ) {
         self.state
             .lock()
             .await
@@ -4251,24 +4869,49 @@ impl Session {
             self.persist_rollout_items(&[RolloutItem::WorldState(world_state_item)])
                 .await;
         }
-        Ok(Arc::new(world_state))
     }
 
-    /// Retains the step captured for execution.
+    /// Retains a selected candidate for the matching active turn, if any.
     pub(crate) async fn set_last_known_step_context(&self, step_context: &Arc<StepContext>) {
-        let turn_state = {
-            let active_turn = self.active_turn.lock().await;
-            active_turn.as_ref().and_then(|active_turn| {
-                active_turn
-                    .task
-                    .as_ref()
-                    .filter(|task| task.turn_context.sub_id == step_context.turn.sub_id)
-                    .map(|_| Arc::clone(&active_turn.turn_state))
-            })
-        };
+        self.retain_step_context(step_context, /*immediate*/ None)
+            .await;
+    }
+
+    async fn retain_step_context(
+        &self,
+        step_context: &Arc<StepContext>,
+        immediate: Option<(Uuid, &StepPreparationTiming)>,
+    ) {
+        let selected = Instant::now();
+        let turn_state = self.turn_state_for(&step_context.turn).await;
+        let retained = turn_state.is_some();
         if let Some(turn_state) = turn_state {
             turn_state.lock().await.last_known_step_context = Some(Arc::clone(step_context));
         }
+        let finished = Instant::now();
+        let (preparation_id, deferred_us, offsets) = if let Some((id, timing)) = immediate {
+            (id, None, timing.offsets(finished))
+        } else if let Some(slot) = step_context.extension_data.remove::<PendingPreparation>()
+            && let Some(pending) = slot.get()
+        {
+            let (delay, offsets) = pending.summary(selected, finished);
+            (pending.id, Some(delay), offsets)
+        } else {
+            return;
+        };
+        let [instructions_us, tools_us, joined_us, resumed_us] = offsets;
+        info!(
+            thread_id = %self.thread_id,
+            turn_id = %step_context.turn.sub_id,
+            %preparation_id,
+            retained,
+            instructions_us,
+            tools_us,
+            joined_us,
+            resumed_us,
+            deferred_us,
+            "step_preparation_us"
+        );
     }
 
     /// Captures one request-scoped view of dynamic state and retains it for the active turn.
@@ -4298,15 +4941,18 @@ impl Session {
         required_servers: &[String],
         required_plugins: &HashSet<String>,
     ) -> CodexResult<Arc<StepContext>> {
-        let step_context = self
+        let preparation_id = PreparationId::reserve(&turn_context);
+        let (step_context, timing) = self
             .capture_step_context_inner(
                 turn_context,
                 cancellation_token,
                 required_servers,
                 required_plugins,
+                preparation_id,
             )
             .await?;
-        self.set_last_known_step_context(&step_context).await;
+        self.retain_step_context(&step_context, preparation_id.map(|id| (id, &timing)))
+            .await;
         Ok(step_context)
     }
 
@@ -4317,7 +4963,7 @@ impl Session {
         turn_context: Arc<TurnContext>,
         cancellation_token: &CancellationToken,
     ) -> CodexResult<Arc<StepContext>> {
-        self.capture_step_context_inner(
+        self.capture_speculative_step_context_with_required_mcp_servers(
             turn_context,
             cancellation_token,
             /*required_servers*/ &[],
@@ -4326,10 +4972,59 @@ impl Session {
         .await
     }
 
-    fn inherits_root_service_tier(&self, session_source: &SessionSource) -> bool {
+    async fn capture_speculative_step_context_with_required_mcp_servers(
+        self: &Arc<Self>,
+        turn_context: Arc<TurnContext>,
+        cancellation_token: &CancellationToken,
+        required_servers: &[String],
+        required_plugins: &HashSet<String>,
+    ) -> CodexResult<Arc<StepContext>> {
+        let preparation_id = PreparationId::reserve(&turn_context);
+        let (step, timing) = self
+            .capture_step_context_inner(
+                turn_context,
+                cancellation_token,
+                required_servers,
+                required_plugins,
+                preparation_id,
+            )
+            .await?;
+        if let Some(id) = preparation_id {
+            // A window reset can use the candidate without retaining it for a model request.
+            let slot = step.extension_data.get_or_init(PendingPreparation::new);
+            let [instructions_us, tools_us, joined_us, prepared_us] =
+                timing.offsets(Instant::now());
+            info!(
+                thread_id = %self.thread_id,
+                turn_id = %step.turn.sub_id,
+                preparation_id = %id,
+                instructions_us,
+                tools_us,
+                joined_us,
+                prepared_us,
+                "candidate_preparation_us"
+            );
+            slot.get_or_init(|| DeferredPreparation {
+                id,
+                timing,
+                // A synchronous log write is still preparation, not selection delay.
+                available: Instant::now(),
+            });
+        }
+        Ok(step)
+    }
+
+    fn inherits_root_service_tier(&self, turn_context: &TurnContext) -> bool {
+        if turn_context
+            .initial_settings
+            .spawn_service_tier_override()
+            .is_some()
+        {
+            return false;
+        }
         match &self.agent_runtime {
             crate::agent::host::AgentRuntimeServices::Controller => matches!(
-                session_source,
+                turn_context.session_source,
                 SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
             ),
             crate::agent::host::AgentRuntimeServices::Host(_) => {
@@ -4338,37 +5033,45 @@ impl Session {
         }
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "step settings and environments require active_turn then state; cloud snapshots require the catalog publication lock"
+    #[tracing::instrument(
+        name = "step_context.capture",
+        level = "info",
+        skip_all,
+        fields(
+            thread_id = %self.thread_id,
+            turn_id = %turn_context.sub_id,
+            preparation_id = preparation_id.map(tracing::field::display)
+        )
     )]
-    #[tracing::instrument(name = "step_context.capture", level = "info", skip_all)]
     async fn capture_step_context_inner(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
         cancellation_token: &CancellationToken,
         required_servers: &[String],
         required_plugins: &HashSet<String>,
-    ) -> CodexResult<Arc<StepContext>> {
+        preparation_id: Option<Uuid>,
+    ) -> CodexResult<(Arc<StepContext>, StepPreparationTiming)> {
         // Read the step's model and record its environments together so an update cannot split them.
         // Match apply_turn_settings and activate_turn_environments: active_turn before state.
         // Wait for executor startup below, after releasing both locks.
-        let (mut settings, environments, inherited_environments) = {
-            let _active = self
-                .active_turn
-                .lock()
+        let (mut settings, active_collaboration_mode, environments, inherited_environments) = {
+            let (_active, state) = self
+                .lock_active_with(&self.state)
                 .or_cancel(cancellation_token)
                 .await?;
-            let _state = self.state.lock().or_cancel(cancellation_token).await?;
+            let settings = turn_context.next_step_settings();
+            let active_collaboration_mode =
+                settings.active_collaboration_mode(state.history.reference_context_item_ref());
             (
-                turn_context.next_step_settings.load_full(),
+                settings,
+                active_collaboration_mode,
                 self.services.turn_environments.snapshot(),
                 self.features
                     .enabled(Feature::SubagentThreadEnvironments)
                     .then(|| self.services.turn_environments.configured_snapshot_now()),
             )
         };
-        if self.inherits_root_service_tier(&turn_context.session_source) {
+        if self.inherits_root_service_tier(&turn_context) {
             let root_service_tier = tokio::select! {
                 biased;
                 tier = crate::agent::host::service_tier(self, settings.selected().service_tier.clone()) => tier,
@@ -4387,6 +5090,20 @@ impl Session {
                 settings = Arc::new(inherited_settings);
             }
         }
+        if self.isolation == codex_extension_api::SessionIsolation::Explicit {
+            // Drop catalog prompts on the captured step without changing shared model or approval policy.
+            let step = Arc::make_mut(&mut settings);
+            let model = Arc::make_mut(&mut step.model_info);
+            model.model_messages = Some(ModelMessages {
+                instructions_template: turn_context
+                    .config
+                    .base_instructions
+                    .as_deref()
+                    .map(Into::into),
+                persistent_instructions: Some("".into()),
+                ..Default::default()
+            });
+        }
         let dynamic_tools = self.dynamic_tools().await;
         let token_budget = token_budget::resolve_token_budget(
             turn_context.configured_token_budget.as_ref(),
@@ -4394,9 +5111,36 @@ impl Session {
             settings.model_info.as_ref(),
         );
         let session_telemetry = settings.telemetry(&turn_context.session_telemetry);
-        let environments = environments.or_cancel(cancellation_token).await?;
-        let inherited_environments = inherited_environments.unwrap_or_else(|| environments.clone());
+        // Use one policy for the prompt, tool descriptions and calls made by this step.
+        let mut environments = environments.or_cancel(cancellation_token).await?;
+        environments.status_mode = if turn_context
+            .config
+            .features
+            .enabled(Feature::TruthfulEnvironmentStatus)
+        {
+            EnvironmentStatusMode::OnUse
+        } else {
+            EnvironmentStatusMode::Inline
+        };
+        let mapping = &self.services.model_id_mapping;
+        let parent_names = environments
+            .environment_names(mapping)
+            .or_cancel(cancellation_token)
+            .await??;
+        let child_only = if parent_names.is_assigned()
+            && let Some(child) = &inherited_environments
+        {
+            let mut pairs = child
+                .environment_ids(mapping)
+                .or_cancel(cancellation_token)
+                .await??;
+            pairs.retain(|pair| !parent_names.can_name(pair.registered().as_str()));
+            pairs
+        } else {
+            Vec::new()
+        };
         // Keep both preparation futures off caller stacks while they are live together.
+        let started = Instant::now();
         let load_agents_md = Box::pin(async {
             let (loaded_agents_md, warnings) = self
                 .services
@@ -4405,7 +5149,7 @@ impl Session {
                 .or_cancel(cancellation_token)
                 .await?;
             self.emit_instruction_warnings(warnings).await;
-            loaded_agents_md
+            loaded_agents_md.map(|docs| (docs, Instant::now()))
         });
         let prepare_tools = Box::pin(async {
             let selected_capability_roots = self
@@ -4441,22 +5185,60 @@ impl Session {
             }
             let extension_data =
                 codex_extension_api::ExtensionData::new(turn_context.sub_id.clone());
-            extension_data.insert(extension_metrics::from_session_telemetry(
-                session_telemetry.clone(),
-            ));
+            if turn_context.config.include_environment_context
+                && let Some(local) = environments.local()
+            {
+                extension_data.insert(codex_extension_api::LocalEnvironmentName(
+                    local.selection.environment_id.clone(),
+                ));
+            }
+            if session_telemetry.metrics_enabled() {
+                extension_data.insert(extension_metrics::from_session_telemetry(
+                    session_telemetry.clone(),
+                ));
+            }
             extension_data.insert_arc(Arc::clone(&settings.model_info.model));
+            extension_data.insert_arc(Arc::clone(&turn_context.config));
+            extension_data.insert(Arc::clone(&dynamic_tools));
+            // Standalone and hosted search must use the same turn-scoped permission mode.
+            extension_data.insert(turn_context.config.web_search_mode.value());
+            if let Some(catalog) = turn_context
+                .extension_data
+                .get::<codex_utils_plugins::PluginIndex>()
+            {
+                extension_data.insert_arc(catalog);
+            }
             extension_data.insert_arc(
                 self.host_skills_for_step(&turn_context, &environments)
                     .await,
             );
+            if crate::skills::pathless_host_skills_enabled(&turn_context, &settings.model_info)
+                || turn_context
+                    .config
+                    .features
+                    .enabled(Feature::HostSkillsRead)
+            {
+                extension_data.insert(self.host_skill_reads(&turn_context, &environments));
+            }
+            if settings.model_info.compress_skill_paths.unwrap_or_else(|| {
+                turn_context
+                    .config
+                    .features
+                    .enabled(Feature::CompressSkillPaths)
+            }) {
+                extension_data.insert(codex_skills_extension::CompressSkillPaths);
+            }
             // Only skill discovery may use a turn's temporary file access. Plugin servers and
-            // hooks use the session inventory above because they can outlive the step.
+            // hooks use the session inventory because they can outlive the step.
             let turn_skill_discovery =
                 if let Some(grants) = turn_context.turn_skill_filesystem_grants(&environments) {
                     if turn_context
                         .config
                         .features
                         .enabled(Feature::SkillCatalogDeltas)
+                        || turn_context
+                            .config
+                            .uses_grouped_skill_catalog(&settings.model_info)
                     {
                         extension_data.insert(grants);
                     }
@@ -4496,64 +5278,47 @@ impl Session {
             if let Some(messages) = model_messages.notes() {
                 extension_data.insert(messages.clone());
             }
-            let mut required_servers = required_servers.to_vec();
-            if settings.model_info.web_search_provider
-                == Some(codex_protocol::openai_models::WebSearchProvider::SearchMcp)
-                && turn_context.apps_enabled()
-                && !turn_context.config.requires_native_search()
-                && (turn_context.config.web_search_mode.value()
-                    != codex_protocol::config_types::WebSearchMode::Disabled
-                    || turn_context
-                        .config
-                        .features
-                        .enabled(codex_features::Feature::HostedSearchPolicy))
-            {
-                required_servers.push(codex_mcp::CODEX_APPS_MCP_SERVER_NAME.to_owned());
+            let captured_executor_discovery_v2 = executor_capability_discovery_v2.as_deref();
+            // Let Apps list skills and plugins during warmup without serializing
+            // the parallel read of project instructions behind the first tool list.
+            if turn_context.sub_id == INITIAL_SUBMIT_ID {
+                self.services
+                    .mcp_runtime
+                    .wait_for_initial_apps_inventory()
+                    .await;
             }
             let catalogs = self.lock_cloud_catalogs().await;
             let (mcp, prepared_recommendations) = tokio::join!(
                 // MCP refresh can be large; keep it off the sampling request's stack.
                 Box::pin(self.mcp_runtime_for_step(
                     turn_context.as_ref(),
+                    &settings.model_info.slug,
                     &selected_capability_roots,
-                    &required_servers,
+                    captured_executor_discovery_v2,
+                    required_servers,
                     required_plugins,
                 )),
                 async {
-                    if tool_suggest_enabled(&turn_context) {
+                    if self.isolation != codex_extension_api::SessionIsolation::Explicit
+                        && tool_suggest_enabled(&turn_context)
+                    {
                         Some(PreparedToolRecommendations::load(self, &turn_context).await)
                     } else {
                         None
                     }
                 },
             );
-            let search = crate::model_search::resolve(
-                turn_context.as_ref(),
-                &settings,
-                &mcp,
-                &self.services,
-            )
-            .await;
-            extension_data.insert(match &search {
-                Some(crate::model_search::ModelSearch::Native { mode, .. }) => *mode,
-                _ => turn_context.config.web_search_mode.value(),
-            });
-            let mcp = if let Some(search) = search {
-                let binding = match &search {
-                    crate::model_search::ModelSearch::Hosted { binding, .. } => Arc::clone(binding),
-                    _ => mcp,
-                };
-                extension_data.insert(search);
-                binding
-            } else {
-                mcp
-            };
-            extension_data.insert(selected_capability_roots);
+            let mcp = mcp?;
+            // Skill and hook admission must use the policy published with this binding.
+            let mut plugin_config = turn_context.config.as_ref().clone();
+            plugin_config.plugins = mcp.config().plugins.clone();
+            plugin_config.config_layer_stack = mcp.config().config_layer_stack.clone();
+            let file_systems = crate::mcp::selected_root_file_systems(&selected_capability_roots);
             let selected_environments = environments.all_selections();
             let select_plugins = |discovery, discovery_v2| {
                 self.services.mcp_manager.selected_plugins_for_step(
                     codex_extension_api::McpServerContributionContext::for_step(
-                        turn_context.config.as_ref(),
+                        &plugin_config,
                         &self.services.mcp_thread_init,
                         &self.services.thread_extension_data,
                         &turn_context.originator,
@@ -4561,6 +5326,7 @@ impl Session {
                         discovery,
                         discovery_v2,
                     )
+                    .with_selected_root_file_systems(&file_systems)
                     .with_session_source(&turn_context.session_source)
                     .with_selected_environments(&selected_environments),
                     &mcp.config().plugins,
@@ -4590,6 +5356,7 @@ impl Session {
                 } else {
                     None
                 };
+            extension_data.insert(selected_capability_roots);
             let executor_hook_sources = crate::hook_runtime::prepare_executor_hook_sources(
                 &mcp,
                 session_plugins.as_ref().unwrap_or(&selected_plugins),
@@ -4616,8 +5383,9 @@ impl Session {
                 })
                 .collect::<Vec<_>>();
             for contributor in self.services.extensions.tool_contributors() {
-                contributor
-                    .prepare_for_step(codex_extension_api::StepPreparationInput {
+                prepare_tool_contributor_for_step(
+                    contributor.as_ref(),
+                    codex_extension_api::StepPreparationInput {
                         turn_id: &turn_context.sub_id,
                         ready_selected_capability_roots: &accessed_roots,
                         executor_capability_discovery: skill_discovery,
@@ -4627,9 +5395,10 @@ impl Session {
                         thread_store: &self.services.thread_extension_data,
                         turn_store: turn_context.extension_data.as_ref(),
                         step_store: &extension_data,
-                    })
-                    .or_cancel(cancellation_token)
-                    .await?;
+                    },
+                    cancellation_token,
+                )
+                .await?;
             }
             drop(catalogs);
             extension_data.insert(selected_plugins);
@@ -4644,19 +5413,42 @@ impl Session {
                 &dynamic_tools,
             )
             .await?;
-            Ok::<_, CodexErr>((executor_hook_sources, mcp, tool_router, extension_data))
+            Ok::<_, CodexErr>((
+                executor_hook_sources,
+                mcp,
+                tool_router,
+                extension_data,
+                Instant::now(),
+            ))
         });
-        // Returned warnings must finish delivery even if tools fail or preparation is cancelled.
-        let (loaded_agents_md, prepared_tools) =
-            tokio::join!(load_agents_md, prepare_tools.or_cancel(cancellation_token));
-        let loaded_agents_md = loaded_agents_md?;
+        // Tool discovery can stall behind the same instruction read. Only instruction errors
+        // can short-circuit so tool failures and cancellation still allow warnings to be delivered.
+        let ((loaded_agents_md, instructions), prepared_tools) = tokio::try_join!(
+            load_agents_md,
+            prepare_tools.or_cancel(cancellation_token).map(Ok),
+        )?;
+        let joined = Instant::now();
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
         }
-        let (executor_hook_sources, mcp, tool_router, extension_data) = prepared_tools??;
-        Ok(Arc::new(StepContext {
+        let (executor_hook_sources, mcp, tool_router, extension_data, tools) = prepared_tools??;
+        // Tool preparation sees only the parent. A spawn can also name child-only bindings.
+        let environment_names = match parent_names {
+            EnvironmentNames::Assigned(parent) if !child_only.is_empty() => {
+                EnvironmentNames::Assigned(parent.iter().cloned().chain(child_only).collect())
+            }
+            names => names,
+        };
+        let inherited_environments = inherited_environments.unwrap_or_else(|| environments.clone());
+        let step = Arc::new(StepContext {
+            active_collaboration_mode,
             sampled_through_sequence: None,
+            native_realtime_origin: Default::default(),
+            worker_self_stop: None,
+            source_response_id: Default::default(),
             serving_assessment: None,
+            guardian_probe: None,
+            hook_rewrote_input: false,
             turn_cancellation: cancellation_token.clone(),
             preempt: turn_context
                 .config
@@ -4670,20 +5462,38 @@ impl Session {
             turn: turn_context,
             extension_data: Arc::new(extension_data),
             environments,
+            environment_names,
             inherited_environments,
             executor_hook_sources,
             mcp,
             tool_router,
             loaded_agents_md,
-        }))
+            renderer: None,
+        });
+        if let Some(id) = preparation_id {
+            step.extension_data.insert(PreparationId(id));
+        }
+        let timing = StepPreparationTiming {
+            started,
+            instructions,
+            tools,
+            joined,
+        };
+        Ok((step, timing))
     }
 
     /// Builds the same history item whether the recipient is live or has been evicted.
     pub(crate) fn inter_agent_history_item(
-        communication: &InterAgentCommunication,
+        communication: &crate::PendingAgentMessage,
         config: &Config,
     ) -> ResponseItem {
-        let mut response_item = communication.to_model_input_item();
+        Self::annotate_agent_message(communication.to_model_input_item(), config)
+    }
+
+    pub(crate) fn annotate_agent_message(
+        mut response_item: ResponseItem,
+        config: &Config,
+    ) -> ResponseItem {
         if let ResponseItem::AgentMessage {
             content,
             internal_chat_message_metadata_passthrough,
@@ -4760,6 +5570,25 @@ impl Session {
                 std::slice::from_mut(&mut response_item),
                 model_info.truncation_policy.into(),
             );
+            if !self.services.executed_tool_calls.captures_result_bodies()
+                && let Some(source) = &communication.predecessor
+            {
+                let sequence = state.history.input_sequence();
+                Arc::make_mut(&mut state.pending_reports).record(sequence, source.0.as_deref());
+            }
+            // Both queued and batched agent mail can add instructions to a voice turn.
+            InputOrigin::UNKNOWN.record(turn_context);
+            // Record the item and its sender at the history write, before shutdown can cancel persistence.
+            self.services
+                .rollout_thread_trace
+                .record_history_item_accepted(
+                    &turn_context.sub_id,
+                    &response_item.item,
+                    communication
+                        .delivery
+                        .as_ref()
+                        .and_then(|d| d.source_tool_call_id.as_ref()),
+                );
         }
         if let Some(delivery) = delivery.take() {
             result_write = delivery.consumed(self.thread_id);
@@ -4779,7 +5608,12 @@ impl Session {
             write.confirm();
         }
         drop(boundary);
-        self.send_raw_response_items(turn_context, &items).await;
+        let [item] = items;
+        self.send_event(
+            turn_context,
+            EventMsg::RawResponseItem(RawResponseItemEvent { item }),
+        )
+        .await;
     }
 
     async fn maybe_warn_on_server_model_mismatch(
@@ -4862,30 +5696,24 @@ impl Session {
         installation: impl Into<CompactedHistoryInstallation<'a>>,
     ) -> bool {
         let installation = installation.into();
-        let compaction_model_hash = match &installation {
-            CompactedHistoryInstallation::Complete(metadata) => &metadata.compaction_model_hash,
-            CompactedHistoryInstallation::Prefix(prefix) => &prefix.model_info.comp_hash,
+        let (compaction_model_hash, trace) = match &installation {
+            CompactedHistoryInstallation::Complete(metadata, trace) => {
+                (Some(&metadata.compaction_model_hash), *trace)
+            }
+            CompactedHistoryInstallation::Prefix(prefix) => {
+                (Some(&prefix.model_info.comp_hash), None)
+            }
+            // Audio compaction retains existing encrypted summaries and their producer hashes.
+            CompactedHistoryInstallation::AudioBudget { .. } => (None, None),
         };
-        crate::model_search::SearchOwner::checkpoint(
-            &self.services.thread_extension_data,
-            &mut items,
-        );
-        let mcp_revision = self
-            .services
-            .executed_tool_calls
-            .mcp_attribution_checkpoint(/*force*/ true)
-            .and_then(|(attribution, revision)| {
-                items.last_mut().map(|envelope| {
-                    envelope.metadata.get_or_insert_default().mcp_attribution = Some(attribution);
-                    revision
-                })
-            });
-        if let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
-            matches!(
-                envelope.item,
-                ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-            )
-        }) {
+        if let Some(compaction_model_hash) = compaction_model_hash
+            && let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
+                matches!(
+                    envelope.item,
+                    ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+                )
+            })
+        {
             checkpoint
                 .metadata
                 .get_or_insert_default()
@@ -4901,16 +5729,44 @@ impl Session {
         let (compacted_item, world_state_baseline, started_item) = {
             let mut state = self.state.lock().await;
             let complete_replacement =
-                matches!(&installation, CompactedHistoryInstallation::Complete(_));
+                matches!(&installation, CompactedHistoryInstallation::Complete(..));
             let replacement = match installation {
-                CompactedHistoryInstallation::Complete(metadata) => {
-                    let context = state
-                        .additional_context
-                        .restore_compacted_items(state.history.annotated_items(), &mut items);
-                    if !context.is_empty() {
-                        items = compact::insert_initial_context_before_last_real_user_or_summary(
-                            items, context,
+                CompactedHistoryInstallation::AudioBudget { snapshot, step } => {
+                    if !state.history.same_audio_input(snapshot) {
+                        return false;
+                    }
+                    let (window_number, window_ids) = state.advance_auto_compact_window();
+                    // Audio eviction retains the prompt, including its old window identity.
+                    if step.turn.config.history_notes().enabled() {
+                        items.retain(|entry| !TokenBudgetContext::is_window_hint(&entry.item));
+                        items.push(
+                            TokenBudgetContext::render_for_step(
+                                step,
+                                window_ids.clone(),
+                                Vec::new(),
+                            )
+                            .into(),
                         );
+                    }
+                    CompactedHistoryReplacement {
+                        items,
+                        world_state_baseline,
+                        metadata: CompactedHistoryMetadata {
+                            input_goal_ids: Default::default(),
+                            message: String::new(),
+                            window_number,
+                            window_ids,
+                            compaction_response_id: None,
+                            compaction_model_hash: None,
+                            reviewer_compaction_hash: None,
+                        },
+                        started_item: None,
+                    }
+                }
+                CompactedHistoryInstallation::Complete(metadata, _) => {
+                    let mut world_state_baseline = world_state_baseline;
+                    if let Some(previous) = state.history.world_state_baseline() {
+                        world_state_baseline.retain_input_context(previous);
                     }
                     CompactedHistoryReplacement {
                         items,
@@ -4937,6 +5793,17 @@ impl Session {
                 metadata,
                 started_item,
             } = replacement;
+            // History assigns sequences on append and on legacy replay. Only newly
+            // rendered context in this replacement should receive a prefix ID.
+            let fresh = items.iter_mut().filter(|entry| {
+                entry
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.history_sequence)
+                    .is_none()
+            });
+            self.context_ids
+                .assign_prefix_ids(fresh.map(|entry| &mut entry.item));
             for envelope in &mut items {
                 self.assign_missing_response_item_id(&mut envelope.item);
             }
@@ -4973,7 +5840,7 @@ impl Session {
                     reviewer_compaction_hash: metadata.reviewer_compaction_hash,
                 },
             );
-            state.reasoning_effort_pin = ReasoningEffortPin::Compacted;
+            state.reasoning_effort_pin = ReasoningEffortPin::UseFirstRequest;
             state
                 .history
                 .set_world_state_baseline(world_state_baseline.clone());
@@ -4984,7 +5851,7 @@ impl Session {
             let compacted_item = CompactedItem {
                 message: metadata.message,
                 replacement_history: Some(replacement_history),
-                guardian_history: state.history.guardian_history_checkpoint(),
+                guardian_history: guardian_checkpoint::guardian_history_checkpoint(&state),
                 retained_context: Some(state.history.retained_context().clone()),
                 mcp_resource_origins: self.services.mcp_runtime.resource_origin_checkpoint(),
                 window_number: Some(metadata.window_number),
@@ -4998,6 +5865,17 @@ impl Session {
             (compacted_item, world_state_baseline, started_item)
         };
 
+        // Use the replacement captured under the state lock, including goal edits retained
+        // by the installer. A later edit or token recomputation cannot change this checkpoint.
+        if let Some((trace, input)) = trace
+            && let Some(replacement) = &compacted_item.replacement_history
+        {
+            trace.record_local_install(
+                input.raw_items(),
+                replacement.iter().map(|entry| &entry.item),
+            );
+        }
+
         if let Some((turn_context, item)) = started_item {
             // The prefix is now known to be valid; announce the install before checkpoint I/O.
             self.emit_turn_item_started(turn_context, item).await;
@@ -5010,13 +5888,7 @@ impl Session {
             // The frozen turn context must not override current settings in persisted metadata.
             RolloutItem::EventMsg(thread_settings::applied_event(self).await),
         ];
-        if self.persist_rollout_items(&rollout_items).await
-            && let Some(revision) = mcp_revision
-        {
-            self.services
-                .executed_tool_calls
-                .mark_mcp_attribution_persisted(revision);
-        }
+        self.persist_rollout_items(&rollout_items).await;
         {
             let mut state = self.state.lock().await;
             state.queue_pending_session_start_source(codex_hooks::SessionStartSource::Compact);
@@ -5077,12 +5949,15 @@ impl Session {
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(item_count = items.len()))]
-    async fn send_raw_response_items(&self, turn_context: &TurnContext, items: &[ResponseItem]) {
+    async fn send_raw_response_items(&self, sub_id: &str, items: &[ResponseItem]) {
         for item in items {
-            self.send_event(
-                turn_context,
-                EventMsg::RawResponseItem(RawResponseItemEvent { item: item.clone() }),
-            )
+            self.services
+                .rollout_thread_trace
+                .record_history_item_accepted(sub_id, item, /*source_tool_call_id*/ None);
+            self.send_event_raw(Event {
+                id: sub_id.to_owned(),
+                msg: EventMsg::RawResponseItem(RawResponseItemEvent { item: item.clone() }),
+            })
             .await;
         }
     }
@@ -5124,29 +5999,32 @@ impl Session {
         step_context: &StepContext,
         world_state: &WorldState,
     ) -> (Vec<WorldStateUpdate>, WorldStateSnapshot) {
-        let rendered = world_state.render_full_with_host_roster().await;
-        self.assemble_initial_context(step_context, rendered).await
+        let (prepared, snapshot) = self
+            .prepare_initial_context(step_context, world_state)
+            .await;
+        let ids = self.state.lock().await.auto_compact_window_ids().clone();
+        let (prefix, items) = prepared.render(step_context, ids);
+        let updates = prefix
+            .into_iter()
+            .map(WorldStateUpdate::prefix_item)
+            .chain(items.into_iter().map(WorldStateUpdate::item))
+            .collect();
+        (updates, snapshot)
     }
 
-    pub(crate) async fn assemble_initial_context(
+    pub(crate) async fn prepare_initial_context(
         &self,
         step_context: &StepContext,
-        (snapshot, updates): (WorldStateSnapshot, Vec<WorldStateUpdate>),
-    ) -> (Vec<WorldStateUpdate>, WorldStateSnapshot) {
+        world_state: &WorldState,
+    ) -> (PreparedInitialContext, WorldStateSnapshot) {
+        let (snapshot, updates) = world_state.render_full_with_host_roster().await;
         let turn_context = step_context.turn.as_ref();
         let mut developer_sections = Vec::<RenderedFragment>::with_capacity(8);
         let mut contextual_user_sections = Vec::<RenderedFragment>::with_capacity(2);
         let mut standalone_items = Vec::<ResponseItem>::new();
         let mut context_window_hints = Vec::new();
-        let (session_source, auto_compact_window_ids) = {
-            let state = self.state.lock().await;
-            (
-                state.session_configuration.session_source.clone(),
-                state.auto_compact_window_ids().clone(),
-            )
-        };
         let separate_guardian_developer_message =
-            crate::guardian::is_basic_session_source(&session_source);
+            crate::guardian::is_basic_session_source(&turn_context.session_source);
         // Keep the guardian policy prompt out of the aggregated developer bundle so it
         // stays isolated as its own top-level developer message for guardian subagents.
         if !separate_guardian_developer_message
@@ -5158,13 +6036,22 @@ impl Session {
         }
         let step_candidates = step_context.extension_data.get::<ToolSuggestCandidates>();
         // Prompt-only recommendations have no install handler to capture candidates for the step.
-        let prompt_only_candidates = if !tool_suggest_enabled(turn_context)
+        let prompt_only_candidates = if self.isolation
+            != codex_extension_api::SessionIsolation::Explicit
+            && !tool_suggest_enabled(turn_context)
             && turn_context
                 .config
                 .features
                 .plugin_recommendations_enabled()
         {
-            match PreparedToolRecommendations::load(self, turn_context).await {
+            let started_at = std::time::Instant::now();
+            let recommendations = PreparedToolRecommendations::load(self, turn_context).await;
+            turn_context.session_telemetry.record_duration(
+                "codex.initial_context.plugin_recommendations_wait_ms",
+                started_at.elapsed(),
+                &[],
+            );
+            match recommendations {
                 PreparedToolRecommendations::Endpoint(tools) => Some(tools),
                 PreparedToolRecommendations::Legacy(_) => None,
             }
@@ -5181,6 +6068,7 @@ impl Session {
                 .contribute_thread_context(
                     &self.services.session_extension_data,
                     &self.services.thread_extension_data,
+                    &step_context.extension_data,
                 )
                 .await
             {
@@ -5210,20 +6098,12 @@ impl Session {
             }
         }
         // This is full-context metadata. Steady-state context diffs should not re-emit it.
-        if turn_context.config.features.enabled(Feature::TokenBudget)
-            && step_context
-                .settings
-                .model_info
-                .resolved_context_window()
-                .is_some()
-        {
-            // Keep the legacy bridge hint when native Notes is disabled. A failed
-            // native request must not fall back to the bridge.
-            if !turn_context
-                .config
-                .token_budget
-                .as_ref()
-                .is_some_and(|config| config.use_history_notes_extension)
+        let mut hints = if step_context.needs_window_identity() {
+            // Only legacy configurations use MCP hints. A failed native fetch never falls back.
+            let config = &turn_context.config;
+            if step_context.token_budget_enabled()
+                && !config.history_notes().notes
+                && config.tool_registry.notes == Default::default()
                 && let Some((text, source_tool_namespace)) = self
                     .services
                     .mcp_runtime
@@ -5254,23 +6134,17 @@ impl Session {
                         (!text.is_empty()).then_some((text, call.source_tool_namespace))
                     })
             {
-                context_window_hints.push(codex_context_fragments::AnnotatedContent::text(
+                context_window_hints.push(AnnotatedContent::text(
                     text,
                     ContentItemKind("notes.thread_hint".to_string()),
                     ContentItemMetadata::tool(source_tool_namespace.map(Into::into)),
                 ));
             }
-            standalone_items.push(
-                crate::context::TokenBudgetContext::new(
-                    session_source
-                        .get_agent_path()
-                        .unwrap_or_else(codex_protocol::AgentPath::root),
-                    auto_compact_window_ids,
-                    step_context.token_budget.as_ref(),
-                )
-                .render_with_hints(context_window_hints),
-            );
-        }
+            Some(context_window_hints)
+        } else {
+            None
+        };
+        let mut window_hint = None;
         let (mut prefix, context) = split_prefix_updates(updates);
         let mut items = Vec::with_capacity(4);
         let mut context = context.into_iter();
@@ -5339,6 +6213,13 @@ impl Session {
             ) {
                 items.push(developer_message);
             }
+            // The window hint is the first standalone item in the first fragment run.
+            if let Some(hints) = hints.take() {
+                window_hint = Some(PreparedWindowHint {
+                    index: items.len(),
+                    hints,
+                });
+            }
             items.append(&mut standalone_items);
             if let Some(initial_multi_agent_mode) = initial_multi_agent_mode
                 && let Some(message) =
@@ -5387,34 +6268,41 @@ impl Session {
         for item in prefix.iter_mut().chain(&mut items) {
             item.set_turn_id_if_missing(&turn_context.sub_id);
         }
-        let updates = prefix
-            .into_iter()
-            .map(WorldStateUpdate::prefix_item)
-            .chain(items.into_iter().map(|item| WorldStateUpdate {
-                placement: Placement::Standalone,
-                content: WorldStateUpdateContent::Item(Box::new(item)),
-            }))
-            .collect();
-        (updates, snapshot)
+        let context = PreparedInitialContext {
+            prefix,
+            items,
+            window_hint,
+        };
+        (context, snapshot)
     }
 
-    #[tracing::instrument(level = "trace", skip_all, fields(item_count = items.len()))]
     pub(crate) async fn persist_rollout_items(&self, items: &[RolloutItem]) -> bool {
-        if let Some(live_thread) = self.live_thread()
+        Self::append_rollout_items(
+            self.live_thread(),
+            &self.services.local_agent_runtime,
+            self.thread_id,
+            items,
+        )
+        .await
+    }
+
+    #[tracing::instrument(name = "persist_rollout_items", level = "trace", skip_all, fields(item_count = items.len()))]
+    async fn append_rollout_items(
+        live_thread: Option<&LiveThread>,
+        runtime: &crate::agent::control::LocalAgentRuntime,
+        thread_id: ThreadId,
+        items: &[RolloutItem],
+    ) -> bool {
+        if let Some(live_thread) = live_thread
             && let Err(e) = live_thread.append_items(items).await
         {
             error!("failed to record rollout items: {e:#}");
-            if self
-                .services
-                .local_agent_runtime
-                .suspension_root()
-                .is_some()
-            {
-                self.services.local_agent_runtime.record_shutdown_failure(
+            if runtime.suspension_root().is_some() {
+                runtime.record_shutdown_failure(
                     crate::thread_manager::AgentTreeShutdownFailure::operation_failed(
                         "tree_suspension",
                         "append_history",
-                        Some(self.thread_id),
+                        Some(thread_id),
                         crate::thread_manager::thread_store_error_kind(&e),
                     ),
                 );
@@ -5473,60 +6361,59 @@ impl Session {
         state.advance_auto_compact_window()
     }
 
-    pub(crate) async fn request_new_context_window(&self) {
-        let mut state = self.state.lock().await;
-        state.request_new_context_window();
-    }
-
-    pub(crate) async fn take_new_context_window_request(&self) -> bool {
-        let mut state = self.state.lock().await;
-        state.take_new_context_window_request()
+    pub(crate) fn allows_auto_compaction(&self) -> bool {
+        self.services
+            .thread_extension_data
+            .get::<compact::AutoCompactionDisabled>()
+            .is_none()
     }
 
     pub(crate) async fn start_new_context_window(
         &self,
         step_context: &StepContext,
         world_state: Arc<WorldState>,
+        trace: &CompactionTraceContext,
     ) {
         let turn_context = step_context.turn.as_ref();
         let history = self.clone_history().await;
         let input_goal_ids = crate::context::UserGoalUpdate::message_ids(history.raw_items());
-        let retained_client_items = crate::compact_remote_v2::retained_client_items(
+        let mut retained_client_items = crate::compact_remote_v2::retained_client_items(
             history.annotated_items(),
             &history.file_audio_durations,
-            |item| {
-                crate::compact_remote_v2::should_retain_client_item(
-                    item,
-                    &turn_context.config.features,
-                )
-            },
+            ResponseItemEnvelope::is_always_retained,
+            Some(&turn_context.config.features),
         );
-        // Resolve the roster before allocating a new context window.
-        let rendered = world_state.render_full_with_host_roster().await;
+        crate::context::world_state::ActiveInputContext::from_history(&history)
+            .retain(history.annotated_items(), &mut retained_client_items);
+        let (prepared, world_state_snapshot) = self
+            .prepare_initial_context(step_context, &world_state)
+            .await;
         let (window_number, window_ids) = self.state.lock().await.start_new_context_window();
-        let (context_updates, world_state_snapshot) =
-            self.assemble_initial_context(step_context, rendered).await;
-        let context_items =
-            crate::context_manager::updates::merge_world_state_updates(context_updates)
-                .into_iter()
-                .map(ResponseItemEnvelope::new)
-                .chain(retained_client_items.into_values())
-                .collect();
+        let (prefix, context) = prepared.render(step_context, window_ids.clone());
+        let context_items = prefix
+            .into_iter()
+            .chain(context)
+            .map(ResponseItemEnvelope::new)
+            .chain(retained_client_items.into_values())
+            .collect();
         let turn_context_item = step_context.to_turn_context_item();
         self.replace_compacted_history(
             context_items,
             turn_context_item,
             world_state_snapshot,
             /*rejected_audio_file_ids*/ Default::default(),
-            CompactedHistoryMetadata {
-                input_goal_ids,
-                message: String::new(),
-                window_number,
-                window_ids,
-                compaction_response_id: None,
-                compaction_model_hash: None,
-                reviewer_compaction_hash: None,
-            },
+            CompactedHistoryInstallation::Complete(
+                CompactedHistoryMetadata {
+                    input_goal_ids,
+                    message: String::new(),
+                    window_number,
+                    window_ids,
+                    compaction_response_id: None,
+                    compaction_model_hash: None,
+                    reviewer_compaction_hash: None,
+                },
+                Some((trace, &history)),
+            ),
         )
         .await;
         self.recompute_token_usage(turn_context).await;
@@ -5550,54 +6437,117 @@ impl Session {
     /// Compaction also establishes that reference when it installs full initial context
     /// into replacement history. Live world-state changes may
     /// independently advance their in-memory baseline within a turn.
+    ///
+    /// With `with_input`, record AGENTS.md and its grouped environment context
+    /// after the accepted submission's additional context.
     #[instrument(level = "trace", skip_all)]
-    pub(crate) async fn record_context_updates_and_set_reference_context_item(
+    pub(crate) async fn record_step_context(
         &self,
         step_context: &StepContext,
+        with_input: bool,
     ) -> CodexResult<Arc<WorldState>> {
-        let turn_context = step_context.turn.as_ref();
-        let reference_context_item = {
-            let state = self.state.lock().await;
-            state.reference_context_item()
+        let previous = loop {
+            if let Some(previous) = self.reference_context_item().await {
+                break previous;
+            }
+            if let Some(world_state) = self
+                .try_publish_initial_context(step_context, with_input)
+                .await?
+            {
+                return Ok(world_state);
+            }
+            // Another publisher installed the prefix. Render this turn against its baseline.
         };
-        let turn_context_item = step_context.to_turn_context_item();
-        let turn_context_changed = reference_context_item.as_ref() != Some(&turn_context_item);
-        let should_inject_full_context = reference_context_item.is_none();
-        let world_state = self
-            .build_world_state_for_step(step_context, should_inject_full_context)
+        let mut world_state = self
+            .build_world_state_for_step(step_context, /*new_window*/ false)
             .await?;
-        // Full initial context resets the baseline; later turns persist only its changes.
-        let (mut context_items, world_state_item) = if should_inject_full_context {
-            let (context_updates, snapshot) = self
-                .build_initial_context_with_world_state(step_context, &world_state)
-                .await;
-            let context_items =
-                crate::context_manager::updates::merge_world_state_updates(context_updates);
-            self.state
-                .lock()
-                .await
-                .history
-                .set_world_state_baseline(snapshot.clone());
-            (
-                context_items,
-                Some(WorldStateItem::full(snapshot.into_object())),
-            )
-        } else {
-            let (snapshot, mut fragments, world_state_item) = self
-                .state
-                .lock()
-                .await
-                .history
-                .render_step_world_state(&world_state);
-            world_state.resolve_host_roster(&mut fragments).await;
-            let items = crate::context_manager::updates::merge_world_state_updates(fragments);
-            self.state
-                .lock()
-                .await
-                .history
-                .set_world_state_baseline(snapshot);
-            (items, world_state_item)
-        };
+        world_state.with_input = with_input;
+        let (snapshot, mut fragments, world_state_item) = self
+            .state
+            .lock()
+            .await
+            .history
+            .render_step_world_state(&world_state);
+        world_state.resolve_host_roster(&mut fragments).await;
+        world_state.prepare_input_roster().await;
+        let items = crate::context_manager::updates::merge_world_state_updates(fragments);
+        let world_state = Self::share_step_context(step_context, world_state);
+        self.state
+            .lock()
+            .await
+            .history
+            .set_world_state_baseline(snapshot);
+        self.publish_step_context(step_context, items, world_state_item, Some(&previous))
+            .await;
+        Ok(world_state)
+    }
+
+    /// Render before acquiring the publication permit so extension and host reads can progress concurrently.
+    /// Only the winner appends the prefix and publishes its world-state and turn checkpoints.
+    async fn try_publish_initial_context(
+        &self,
+        step_context: &StepContext,
+        with_input: bool,
+    ) -> CodexResult<Option<Arc<WorldState>>> {
+        let mut world_state = self
+            .build_world_state_for_step(step_context, /*new_window*/ true)
+            .await?;
+        world_state.with_input = with_input;
+        let (updates, snapshot) = self
+            .build_initial_context_with_world_state(step_context, &world_state)
+            .await;
+        world_state.prepare_input_roster().await;
+        let _permit = self
+            .initial_context_publication
+            .acquire()
+            .await
+            .map_err(|err| CodexErr::Fatal(format!("cannot publish initial context: {err}")))?;
+        if self.reference_context_item().await.is_some() {
+            return Ok(None);
+        }
+        let world_state = Self::share_step_context(step_context, world_state);
+        let mut items = crate::context_manager::updates::merge_world_state_updates(updates);
+        {
+            let mut state = self.state.lock().await;
+            // Recovery may need to append full instructions after a surviving prefix.
+            if state.history.annotated_items().is_empty() {
+                self.context_ids.assign_prefix_ids(items.iter_mut());
+            }
+            state.history.set_world_state_baseline(snapshot.clone());
+        }
+        self.publish_step_context(
+            step_context,
+            items,
+            Some(WorldStateItem::full(snapshot.into_object())),
+            /*previous*/ None,
+        )
+        .await;
+        Ok(Some(world_state))
+    }
+
+    fn share_step_context(step: &StepContext, mut state: WorldState) -> Arc<WorldState> {
+        let with_input = std::mem::take(&mut state.with_input);
+        if let Some(deferred) = state.deferred.take() {
+            step.turn.extension_data.insert(deferred);
+        }
+        let state = Arc::new(state);
+        if with_input {
+            step.turn.extension_data.insert_arc(Arc::clone(&state));
+        }
+        state
+    }
+
+    async fn publish_step_context(
+        &self,
+        step_context: &StepContext,
+        mut context_items: Vec<ResponseItem>,
+        world_state_item: Option<WorldStateItem>,
+        previous: Option<&TurnContextItem>,
+    ) {
+        let turn_context = step_context.turn.as_ref();
+        let turn_context_item = step_context.to_turn_context_item();
+        let turn_context_changed = previous != Some(&turn_context_item);
+        let should_inject_full_context = previous.is_none();
         if !should_inject_full_context && turn_context_changed {
             context_items.extend(
                 self.build_turn_context_contribution_items(step_context)
@@ -5607,7 +6557,7 @@ impl Session {
         // A snapshot can change without producing model-visible or TurnContext updates.
         let only_world_state_changed = !turn_context_changed && context_items.is_empty();
         if only_world_state_changed && world_state_item.is_none() {
-            return Ok(Arc::new(world_state));
+            return;
         }
         if !context_items.is_empty() {
             self.record_conversation_items(
@@ -5624,20 +6574,24 @@ impl Session {
         }
         // A snapshot-only change does not require a duplicate TurnContext record.
         if only_world_state_changed {
-            return Ok(Arc::new(world_state));
+            return;
         }
-        // Persist one `TurnContextItem` per real user turn so resume/lazy replay can recover the
-        // latest durable baseline even when this turn emitted no model-visible context diffs.
-        // Checkpoint current thread-owned settings after the first turn's context:
-        // the step may predate an acknowledged update or use executor-owned permissions.
-        // Serialize with settings updates so an older checkpoint cannot supersede a newer one.
-        let _settings_guard = if should_inject_full_context {
+        // TurnContext records what ran and also seeds resume metadata. Checkpoint
+        // the durable settings on the first turn (which may use executor-owned
+        // permissions) and while a temporary effort differs from what should resume.
+        let checkpoint = should_inject_full_context
+            || turn_context
+                .initial_settings
+                .selected()
+                .effort_before_override
+                .is_some();
+        let _settings_guard = if checkpoint {
             Some(thread_settings::acquire_persistence_lock(self).await)
         } else {
             None
         };
         let mut rollout_items = vec![RolloutItem::TurnContext(turn_context_item.clone())];
-        if should_inject_full_context {
+        if checkpoint {
             rollout_items.push(RolloutItem::EventMsg(
                 thread_settings::applied_event(self).await,
             ));
@@ -5648,22 +6602,23 @@ impl Session {
         // context items.
         let mut state = self.state.lock().await;
         state.set_reference_context_item(Some(turn_context_item));
-        Ok(Arc::new(world_state))
     }
 
     /// Record reported spending without changing the context baseline or estimating usage.
     pub(crate) async fn record_incomplete_response_usage(
         &self,
         turn_context: &TurnContext,
-        settings: &ResolvedStepSettings,
+        sampling_settings: Option<&ResolvedStepSettings>,
         incomplete: &ResponseIncompleteError,
         charge: crate::client_common::SamplingCharge,
     ) {
         if let Some(response_id) = &incomplete.response_id {
             self.record_response_token_usage(
                 turn_context,
+                sampling_settings,
                 response_id,
                 incomplete.token_usage.as_ref(),
+                /*incomplete_error*/ true,
             )
             .await;
         }
@@ -5671,7 +6626,7 @@ impl Session {
         let _ = self
             .record_token_usage_info(
                 turn_context,
-                settings,
+                sampling_settings.unwrap_or(&turn_context.initial_settings),
                 crate::client_common::SamplingUsage {
                     provider: incomplete.token_usage.clone(),
                     charge,
@@ -5705,6 +6660,7 @@ impl Session {
     pub(crate) async fn record_observed_response_completed(
         &self,
         turn_context: &TurnContext,
+        sampling_settings: Option<&ResolvedStepSettings>,
         response_id: &str,
         usage: Option<&TokenUsage>,
         usage_metadata: Option<&ResponseUsageMetadata>,
@@ -5713,37 +6669,82 @@ impl Session {
             turn_context,
             EventMsg::RawResponseCompleted(RawResponseCompletedEvent {
                 response_id: response_id.to_string(),
+                guardian: None,
                 token_usage: usage.cloned(),
                 usage_metadata: usage_metadata.cloned(),
             }),
         )
         .await;
-        self.record_response_token_usage(turn_context, response_id, usage)
-            .await;
+        self.record_response_token_usage(
+            turn_context,
+            sampling_settings,
+            response_id,
+            usage,
+            /*incomplete_error*/ false,
+        )
+        .await;
     }
 
     pub(crate) async fn record_response_token_usage(
         &self,
         turn_context: &TurnContext,
+        sampling_settings: Option<&ResolvedStepSettings>,
         response_id: &str,
         usage: Option<&TokenUsage>,
+        incomplete_error: bool,
     ) {
         let Some(usage) = usage else {
             return;
         };
+        time_reminder::record_cost_usage(turn_context, sampling_settings, usage);
         let record = self.state.lock().await.record_token_usage(
             self.thread_id,
-            &turn_context.sub_id,
+            turn_context,
             self.session_id(),
-            turn_context
-                .turn_metadata_state
-                .root_turn_id()
-                .unwrap_or_else(|| turn_context.sub_id.clone()),
             response_id.to_string(),
+            sampling_settings.map(|settings| settings.model_info.slug.as_str()),
             usage,
         );
+        if let Some(model) = &record.model {
+            self.forward_guardian_usage(turn_context, model, response_id, usage, incomplete_error)
+                .await;
+        }
         self.persist_rollout_items(&[RolloutItem::TokenUsageRecord(record)])
             .await;
+    }
+
+    pub(crate) async fn forward_guardian_usage(
+        &self,
+        turn_context: &TurnContext,
+        model: &str,
+        response_id: &str,
+        usage: &TokenUsage,
+        incomplete_error: bool,
+    ) {
+        if let Some(parent) = self
+            .services
+            .thread_extension_data
+            .get::<crate::guardian_review::GuardianParent>()
+            && let Some(parent_turn_id) = turn_context.turn_metadata_state.parent_turn_id()
+            && let Some(session) = parent.0.upgrade()
+        {
+            let attribution = codex_protocol::protocol::GuardianResponseAttribution {
+                parent_turn_id,
+                model: model.to_owned(),
+                incomplete_error,
+            };
+            let item = crate::guardian_review::guardian_usage_item(
+                attribution,
+                response_id.to_owned(),
+                usage.clone(),
+            );
+            // Let the parent finish the write without delaying the review verdict.
+            if let Some(write) = session.track_code_mode_message() {
+                session.start_review_write(vec![item], write, /*settings*/ None);
+            } else {
+                session.persist_rollout_items(&[item]).await;
+            }
+        }
     }
 
     pub(crate) async fn record_token_usage_info(
@@ -5795,10 +6796,7 @@ impl Session {
                     }
                 }
             };
-            let turn_state = self
-                .input_queue
-                .turn_state_for_sub_id(&self.active_turn, &turn_context.sub_id)
-                .await;
+            let turn_state = self.turn_state_for(turn_context).await;
             if let Some(turn_state) = turn_state {
                 turn_state.lock().await.token_usage_by_model.record(
                     settings.selected_collaboration_mode().model(),
@@ -5923,8 +6921,10 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         model_info: &ModelInfo,
-        response_item: ResponseItem,
+        mut response_item: ResponseItem,
+        file_environment: Option<MessageFileEnvironment>,
     ) {
+        self.assign_missing_response_item_id(&mut response_item);
         // Add to conversation history and persist response item to rollout.
         self.record_conversation_items(
             turn_context,
@@ -5934,7 +6934,10 @@ impl Session {
         .await;
 
         // Derive a turn item and emit lifecycle events if applicable.
-        if let Some(item) = parse_turn_item(&response_item) {
+        if let Some(mut item) = parse_turn_item(&response_item) {
+            if let TurnItem::AgentMessage(message) = &mut item {
+                message.file_environment = file_environment;
+            }
             self.emit_turn_item_started(turn_context, &item).await;
             self.emit_turn_item_completed(turn_context, item).await;
         }
@@ -5944,21 +6947,39 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         model_info: &ModelInfo,
-        input: &[UserInput],
+        input: &[ResolvedUserInput],
         client_id: Option<String>,
         metadata: UserInputMetadata,
         persist_context: PersistContext,
-    ) {
-        // Persist the user message to history, but emit the turn item from `UserInput` so
-        // UI-only `text_elements` are preserved. `ResponseItem::Message` does not carry
-        // those spans, and `record_response_item_and_emit_turn_item` would drop them.
-        let mut user_image_content_indices = HashMap::new();
-        let mut response_item = self.response_item_from_user_input_with_image_positions(
-            input.to_vec(),
-            &mut user_image_content_indices,
-        );
-        if let Some(uuid) = metadata.response_item_uuid {
-            response_item.set_id(Some(ResponseItemId::for_admitted_user_input(uuid)));
+    ) -> std::io::Result<()> {
+        let realtime = match metadata.realtime_handoff_id {
+            Some(id) => self.pending_realtime_handoff(id, input).await,
+            None => None,
+        };
+        let display_input = input
+            .iter()
+            .map(ResolvedUserInput::to_user_input)
+            .collect::<Vec<_>>();
+        // Emit full prompt telemetry only for inputs selected for recording.
+        turn_context.session_telemetry.user_prompt(&display_input);
+        let mut user_message_item = UserMessageItem {
+            id: metadata
+                .user_item_uuid
+                .unwrap_or_else(|| self.context_ids.next_turn_item_id())
+                .to_string(),
+            client_id,
+            content: display_input,
+        };
+        let (mut response_item, user_image_content_indices) =
+            Self::response_item_from_user_input_with_image_positions(input);
+        if let Some(uuid) = metadata.user_item_uuid {
+            // Realtime already advertised this exact Responses ID in its handoff receipt.
+            let id = if metadata.realtime_handoff_id.is_some() {
+                Some(ResponseItemId::for_admitted_user_input(uuid))
+            } else {
+                self.context_ids.user_input_response_id(uuid)
+            };
+            response_item.set_id(id);
         }
         if metadata.origin == codex_history::UserInputOrigin::Heartbeat
             && let ResponseItem::Message {
@@ -5972,38 +6993,47 @@ impl Session {
                 codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
             )]);
         }
-        let (prepared_items, image_preparations) = self
-            .prepare_conversation_items_for_history(
+        let envelope = ResponseItemEnvelope {
+            item: response_item,
+            metadata: metadata.acceptance_order.map(|order| CodexHarnessMetadata {
+                user_input_order: Some(order),
+                ..Default::default()
+            }),
+        };
+        let record_result = async {
+            let (items, images) = self
+                .prepare_input_items(turn_context, model_info, vec![envelope])
+                .await?;
+            apply_prepared_image_file_ids(
+                &mut user_message_item,
+                &items,
+                &user_image_content_indices,
+            );
+            self.record_prepared_items(
                 turn_context,
                 model_info,
-                vec![ResponseItemEnvelope {
-                    item: response_item,
-                    metadata: metadata.acceptance_order.map(|order| CodexHarnessMetadata {
-                        user_input_order: Some(order),
-                        ..Default::default()
-                    }),
-                }],
+                items,
+                images,
+                realtime.as_ref().map(DurableRecord::RealtimeHandoff),
+                (!input.is_empty())
+                    .then_some(InputOrigin::Accepted(metadata.native_realtime_origin)),
             )
-            .await;
-        let mut user_message_item = UserMessageItem::new(input);
-        apply_prepared_image_file_ids(
-            &mut user_message_item,
-            &prepared_items,
-            &user_image_content_indices,
-        );
-        self.record_prepared_conversation_items(
-            turn_context,
-            model_info,
-            prepared_items,
-            image_preparations,
-        )
+            .await
+        }
         .await;
+        if let Err(error) = record_result {
+            if let Some(prepared) = realtime {
+                self.reject_realtime_handoff(prepared.id).await;
+            }
+            return Err(error);
+        }
         if metadata.origin.is_user() {
             self.services
                 .analytics_events_client
                 .track_accepted_user_input(&turn_context.sub_id, metadata.used_dictation);
         }
-        user_message_item.client_id = client_id;
+        // Existing clients use this accepted input item to identify delegated turns.
+        // The realtime receipt adds provenance without changing that live contract.
         let turn_item = TurnItem::UserMessage(user_message_item);
         self.emit_turn_item_started(turn_context, &turn_item).await;
         self.emit_turn_item_completed_with_metadata(
@@ -6011,9 +7041,11 @@ impl Session {
             turn_item,
             /*content_token_count*/ None,
             Some(&metadata.extension_data),
+            /*rendering*/ None,
         )
         .await;
         self.ensure_rollout_materialized(persist_context).await;
+        Ok(())
     }
 
     pub(crate) async fn notify_stream_error(
@@ -6032,17 +7064,6 @@ impl Session {
             additional_details: Some(additional_details),
         });
         self.send_event(turn_context, event).await;
-    }
-
-    pub(crate) async fn record_memory_citation_for_turn(&self, sub_id: &str) {
-        let turn_state = self
-            .input_queue
-            .turn_state_for_sub_id(&self.active_turn, sub_id)
-            .await;
-        let Some(turn_state) = turn_state else {
-            return;
-        };
-        turn_state.lock().await.has_memory_citation = true;
     }
 
     pub(crate) fn hooks(&self) -> Arc<Hooks> {
@@ -6072,6 +7093,17 @@ impl Session {
         self.ensure_rollout_materialized(PersistContext::Standard)
             .await;
         Some(rollout_path)
+    }
+
+    pub(crate) async fn pending_session_start_source(
+        &self,
+    ) -> Option<codex_hooks::SessionStartSource> {
+        self.state
+            .lock()
+            .await
+            .pending_session_start_sources
+            .front()
+            .copied()
     }
 
     pub(crate) async fn take_pending_session_start_source(
@@ -6165,13 +7197,39 @@ pub(crate) fn emit_subagent_session_started(
     analytics_events_client.track_subagent_thread_started(input);
 }
 
+fn validate_hooks_for_fixed_tools(
+    hooks: &Hooks,
+    policy: &codex_extension_api::ToolPolicy,
+    tools: &[DynamicToolSpec],
+) -> anyhow::Result<()> {
+    let mut names = Vec::new();
+    for tool in tools {
+        let DynamicToolSpec::Function(tool) = tool else {
+            anyhow::bail!("a fixed dynamic tool catalog requires standalone functions");
+        };
+        let name = ToolName::plain(&tool.name);
+        if policy.allows(&name) {
+            names.push(crate::tools::registry::function_hook_tool_name(&name));
+        }
+    }
+    let inputs = names
+        .iter()
+        .flat_map(|name| {
+            std::iter::once(name.name()).chain(name.matcher_aliases().iter().map(String::as_str))
+        })
+        .collect::<Vec<_>>();
+    hooks.validate_explicit_session(Some(&inputs))
+}
+
 /// Builds hook configuration for one config snapshot, including any enabled plugin hooks.
 async fn build_hooks_config(
     config: &Config,
+    isolation: codex_extension_api::SessionIsolation,
     plugins_manager: &PluginsManager,
     environment: Option<&TurnEnvironment>,
     disabled_plugin_ids: &[String],
 ) -> HooksConfig {
+    // TODO(anp): Keep the local shell for host hooks when remote environments are also selected.
     let (hook_shell_program, hook_shell_argv) = environment
         .and_then(|environment| environment.shell.as_ref())
         .map(|shell| {
@@ -6181,23 +7239,26 @@ async fn build_hooks_config(
             (Some(program), argv)
         })
         .unwrap_or_default();
-    let plugins_input = config.plugins_config_input();
-    let plugin_outcome = plugins_manager
-        .plugins_for_config(&plugins_input)
-        .await
-        .without_plugins(disabled_plugin_ids);
-    let plugin_hook_sources = plugin_outcome.effective_plugin_hook_sources();
-    let plugin_hook_load_warnings = plugin_outcome.effective_plugin_hook_warnings();
-    HooksConfig {
-        legacy_notify_argv: config.notify.clone(),
+    let mut hooks = HooksConfig {
+        managed_only: isolation == codex_extension_api::SessionIsolation::Explicit,
         feature_enabled: config.features.enabled(Feature::CodexHooks),
         bypass_hook_trust: config.bypass_hook_trust,
         config_layer_stack: Some(config.config_layer_stack.clone()),
-        plugin_hook_sources,
-        plugin_hook_load_warnings,
         shell_program: hook_shell_program,
         shell_args: hook_shell_argv,
+        ..Default::default()
+    };
+    if !hooks.managed_only {
+        let plugins_input = config.plugins_config_input();
+        let plugin_outcome = plugins_manager
+            .plugins_for_config(&plugins_input)
+            .await
+            .without_plugins(disabled_plugin_ids);
+        hooks.legacy_notify_argv = config.notify.clone();
+        hooks.plugin_hook_sources = plugin_outcome.effective_plugin_hook_sources();
+        hooks.plugin_hook_load_warnings = plugin_outcome.effective_plugin_hook_warnings();
     }
+    hooks
 }
 
 #[cfg(test)]

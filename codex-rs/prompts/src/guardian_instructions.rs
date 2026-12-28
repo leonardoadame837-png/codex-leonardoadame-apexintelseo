@@ -9,8 +9,8 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::input_text;
 
-const TENANT_POLICY_CONFIG_PLACEHOLDER: &str = "{{ tenant_policy_config }}";
-const EXTRA_POLICY_PLACEHOLDER: &str = "{{ extra_policy }}";
+pub const TENANT_POLICY_CONFIG_PLACEHOLDER: &str = "{{ tenant_policy_config }}";
+pub const EXTRA_POLICY_PLACEHOLDER: &str = "{{ extra_policy }}";
 
 /// Reviewer base instructions composed from the effective policy and caller-owned output contract.
 #[derive(Debug, Clone, Copy)]
@@ -76,7 +76,7 @@ impl ContextualUserFragment for GuardianPolicyInstructions<'_> {
         input_text(match transcript_format {
             TranscriptFormat::Line => instructions,
             TranscriptFormat::Json => {
-                format!("{TRANSCRIPT_JSON_INSTRUCTIONS}\n\n{instructions}")
+                format!("{instructions}\n\n{TRANSCRIPT_JSON_INSTRUCTIONS}")
             }
         })
     }
@@ -154,7 +154,7 @@ impl ContextualUserFragment for GuardianClassifierInstructions<'_> {
         input_text(match transcript_format {
             TranscriptFormat::Line => instructions,
             TranscriptFormat::Json => {
-                format!("{TRANSCRIPT_JSON_INSTRUCTIONS}\n\n{instructions}")
+                format!("{instructions}\n\n{TRANSCRIPT_JSON_INSTRUCTIONS}")
             }
         })
     }

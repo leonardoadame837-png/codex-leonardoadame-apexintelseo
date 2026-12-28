@@ -16,6 +16,7 @@ fn command_item(status: CommandExecutionStatus) -> ThreadItemPayload {
         script_path: None,
         model_context: None,
         sandbox_type: None,
+        executor_environment_id: None,
         command: "cargo check".to_string(),
         cwd: LegacyAppPathString::from_string("/tmp/project"),
         process_id: None,
@@ -105,7 +106,10 @@ fn failed_commands_keep_failure_when_exit_code_is_missing_or_zero() {
             *exit_code = exit;
         }
         let command = CommandHistory::from_item(item).unwrap();
-        assert_eq!((command.exit_code, command.duration), (1, Duration::ZERO));
+        assert_eq!(
+            (command.output.exit_code, command.duration),
+            (Some(1), Duration::ZERO)
+        );
     }
 }
 
@@ -214,12 +218,16 @@ fn historical_command_fallbacks_preserve_status_output_and_group_boundaries() {
         } = &mut item
         {
             *item_source = source;
-            if label == "opaque command" {
+            if label == "declined" {
+                *command = r#"cargo "check""#.to_owned();
+            } else if label == "opaque command" {
                 *command = r#"C:\Program Files\Git\bin\bash.exe -lc "echo hi""#.to_owned();
             } else if label == "UNC command" {
                 *command = r"\\server\share\tool.exe -arg".to_owned();
             }
-            *aggregated_output = Some("first line\n  indented output\nlast line".to_owned());
+            *aggregated_output = Some(
+                "first line\n  indented output\r\nlong stale message\r\x1b[Klast line".to_owned(),
+            );
             *exit_code = recorded_exit;
         }
         let cells = thread_items_to_transcript_cells(
@@ -231,7 +239,7 @@ fn historical_command_fallbacks_preserve_status_output_and_group_boundaries() {
         );
         assert_eq!(cells.len(), 3);
         if label == "declined" {
-            assert_eq!(cells[1].tool_call_labels(), ["Declined · cargo check"]);
+            assert_eq!(cells[1].tool_call_labels(), [r#"Declined · cargo "check""#]);
         }
         for cell in [&cells[0], &cells[2]] {
             assert!(

@@ -24,6 +24,8 @@ use codex_core::windows_sandbox::run_windows_sandbox_setup;
 use codex_core::windows_sandbox::sandbox_setup_is_complete;
 use codex_features::Feature;
 use codex_protocol::config_types::WindowsSandboxLevel;
+use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::error::SandboxErr;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemAccessMode;
@@ -38,6 +40,7 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::user_input::UserInput;
 use codex_sandboxing::SandboxCommand;
+use codex_sandboxing::SandboxExecutables;
 use codex_sandboxing::SandboxManager;
 use codex_sandboxing::SandboxSelection;
 use codex_sandboxing::SandboxTransformRequest;
@@ -53,8 +56,6 @@ use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::test_codex::TestCodexHarness;
 use core_test_support::test_codex::test_codex;
-use core_test_support::wait_for_event;
-use core_test_support::wait_for_event_with_timeout;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use serial_test::serial;
@@ -65,6 +66,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::runtime::Builder;
 
 struct EnvVarGuard {
     key: &'static str,
@@ -121,42 +123,19 @@ fn codex_home_for_windows_sandbox_test(name: &str) -> anyhow::Result<TestCodexHo
     Ok(TestCodexHome::Temporary(TempDir::new()?))
 }
 
-fn stage_windows_sandbox_helpers() -> anyhow::Result<()> {
-    let test_exe = std::env::current_exe().context("resolve current Windows test executable")?;
-    let test_exe_dir = test_exe
-        .parent()
-        .context("Windows test executable should have a parent directory")?;
-    let resources_dir = test_exe_dir.join("codex-resources");
-    match std::fs::create_dir_all(&resources_dir) {
-        Ok(()) => {}
-        Err(err)
-            if err.kind() == std::io::ErrorKind::PermissionDenied && resources_dir.is_dir() => {}
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("create resources dir {}", resources_dir.display()));
-        }
-    }
-    for helper_name in ["codex-windows-sandbox-setup", "codex-command-runner"] {
-        let helper = codex_utils_cargo_bin::cargo_bin(helper_name)?;
-        let file_name = Path::new(helper_name).with_extension("exe");
-        let destination = resources_dir.join(file_name);
-        if let Err(err) = codex_utils_cargo_bin::copy_executable(&helper, &destination) {
-            // A sandbox helper can briefly remain alive after the sandboxed
-            // command exits. Bazel may retry the test while that process still
-            // has the staged executable open, so keep the already-staged copy.
-            if err.kind() == std::io::ErrorKind::PermissionDenied && destination.exists() {
-                continue;
-            }
-            return Err(err).with_context(|| {
-                format!(
-                    "stage Windows sandbox helper {} at {}",
-                    helper.display(),
-                    destination.display()
-                )
-            });
-        }
-    }
-    Ok(())
+// Acquire the blocking file lock before Tokio starts and release it after runtime cleanup.
+fn run_elevated_test(
+    builder: &mut Builder,
+    scenario: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let guard = WindowsSandboxAccountTestGuard::acquire()?;
+    guard.stage_helpers(
+        &std::env::current_exe()?.with_file_name("codex-resources"),
+        &codex_utils_cargo_bin::cargo_bin("codex-windows-sandbox-setup")?,
+        &codex_utils_cargo_bin::cargo_bin("codex-command-runner")?,
+    )?;
+    let runtime = builder.enable_all().build()?;
+    runtime.block_on(scenario)
 }
 
 fn escape_toml_path(path: &Path) -> String {
@@ -296,6 +275,85 @@ fn windows_sandbox_cli_preserves_managed_deny_reads_across_launches() -> anyhow:
     Ok(())
 }
 
+#[test]
+#[serial(codex_home)]
+fn windows_sandbox_first_launch_reads_private_paths_while_helper_is_busy() -> anyhow::Result<()> {
+    let _account_guard = WindowsSandboxAccountTestGuard::acquire()?;
+    let home = codex_home_for_windows_sandbox_test("windows-cli-private-reads")?;
+    let fixture = TempDir::new()?;
+    let root = dunce::canonicalize(fixture.path())?;
+    let (codex, _) = stage_windows_sandbox_cli(&root.join("bin"))?;
+    for dir in ["work", "extra", "denied", "profile/Documents"] {
+        std::fs::create_dir_all(root.join(dir))?;
+    }
+    // A deny keeps the explicit read root visible even on policies that normally
+    // collapse full disk access to an empty list of readable roots.
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            r#"default_permissions = "test"
+[windows]
+sandbox = "elevated"
+allow_mxc = false
+[permissions.test.filesystem]
+":root" = "read"
+"{}" = "read"
+"{}" = "read"
+"{}" = "deny"
+[permissions.test.network]
+enabled = false
+"#,
+            escape_toml_path(&root.join("extra")),
+            escape_toml_path(&root.join("profile")),
+            escape_toml_path(&root.join("denied")),
+        ),
+    )?;
+
+    // Keep the background helper busy for the entire launch, without a timing dependency.
+    let output = Command::new("powershell.exe")
+        .current_dir(root.join("work"))
+        .env("CODEX_HOME", home.path())
+        .env("USERPROFILE", root.join("profile"))
+        .env("TEST_CODEX", codex)
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"
+            $ErrorActionPreference = 'Stop'
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $system = [Environment]::SystemDirectory
+            foreach ($dir in '.', '..\extra', '..\profile\Documents') {
+                & "$system\icacls.exe" $dir /inheritance:r /grant:r "*${sid}:(OI)(CI)F" | Out-Null
+                if ($LASTEXITCODE) { throw 'could not make fixture private' }
+            }
+            Set-Content -Encoding ascii work.txt WORK
+            Set-Content -Encoding ascii ..\extra\extra.txt EXTRA
+            Set-Content -Encoding ascii ..\profile\Documents\doc.txt PROFILE
+            $busy = [Threading.Mutex]::new($false, 'Local\CodexSandboxReadAcl')
+            $extra = (Resolve-Path ..\extra\extra.txt).Path
+            $doc = (Resolve-Path ..\profile\Documents\doc.txt).Path
+            Set-Content -Encoding ascii probe.cmd @(
+                '@type work.txt'
+                ('@type "' + $extra + '"')
+                ('@type "' + $doc + '"')
+            )
+            & $env:TEST_CODEX sandbox -- "$system\cmd.exe" /d /c probe.cmd
+            $busy.Dispose()
+            exit $LASTEXITCODE
+        "#,
+        ])
+        .output()?;
+    assert!(output.status.success(), "first launch failed: {output:?}");
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        ["WORK", "EXTRA", "PROFILE"]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[serial(codex_home)]
 async fn windows_elevated_setup_rejects_default_root_deny() -> anyhow::Result<()> {
@@ -420,14 +478,15 @@ async fn windows_restricted_token_rejects_exact_and_glob_deny_read_policy() -> a
     Ok(())
 }
 
-#[tokio::test]
+#[test]
 #[serial(codex_home)]
-async fn windows_elevated_temp_only_core_and_direct_spawn_enforce_carveouts() -> anyhow::Result<()>
-{
-    let _account_guard = WindowsSandboxAccountTestGuard::acquire()?;
+fn windows_elevated_temp_only_core_and_direct_spawn_enforce_carveouts() -> anyhow::Result<()> {
+    run_elevated_test(&mut Builder::new_current_thread(), check_temp_carveouts())
+}
+
+async fn check_temp_carveouts() -> anyhow::Result<()> {
     let codex_home = codex_home_for_windows_sandbox_test("windows-temp-only-child-codex-home")?;
     let _codex_home_guard = EnvVarGuard::set("CODEX_HOME", codex_home.path().as_os_str());
-    stage_windows_sandbox_helpers()?;
     let fixture = TempDir::new()?;
     let root = dunce::canonicalize(fixture.path())?;
     let (codex, _) = stage_windows_sandbox_cli(&root.join("bin"))?;
@@ -516,17 +575,14 @@ async fn windows_elevated_temp_only_core_and_direct_spawn_enforce_carveouts() ->
                     },
                     permissions: &permission_profile,
                     workspace_roots: Some(std::slice::from_ref(&cwd_uri)),
-                    runtime_readable_paths: &[],
                     selection: SandboxSelection::Explicit(SandboxType::WindowsRestrictedToken),
-                    enforce_managed_network: false,
-                    environment_id: None,
-                    network: None,
+                    network: Default::default(),
                     sandbox_policy_cwd: &cwd_uri,
-                    sandbox_exe: Some(codex.as_path()),
+                    executables: SandboxExecutables::Launcher(Some(codex.as_path())),
                     use_legacy_landlock: false,
                     windows_sandbox_level: WindowsSandboxLevel::Elevated,
                 })?
-                .into_command_request();
+                .into_command_request()?;
             let output = Command::new(&request.command[0])
                 .args(&request.command[1..])
                 .current_dir(request.cwd.to_abs_path()?)
@@ -604,18 +660,32 @@ async fn windows_elevated_temp_only_core_and_direct_spawn_enforce_carveouts() ->
     Ok(())
 }
 
-#[tokio::test]
+#[test]
 #[serial(codex_home)]
-async fn windows_elevated_does_not_create_missing_workspace_metadata() -> anyhow::Result<()> {
-    let _account_guard = WindowsSandboxAccountTestGuard::acquire()?;
+fn windows_elevated_does_not_create_missing_workspace_metadata() -> anyhow::Result<()> {
+    run_elevated_test(&mut Builder::new_current_thread(), check_missing_metadata())
+}
+
+async fn check_missing_metadata() -> anyhow::Result<()> {
     let codex_home =
         codex_home_for_windows_sandbox_test("windows-elevated-missing-metadata-codex-home")?;
     let _codex_home_guard = EnvVarGuard::set("CODEX_HOME", codex_home.path().as_os_str());
-    stage_windows_sandbox_helpers()?;
-    let workspace = TempDir::new()?;
+    let user_profile = dirs::home_dir().context("resolve user profile")?;
+    let workspace = TempDir::new_in(&user_profile)?;
+    let other = TempDir::new_in(&user_profile)?;
     let cwd = dunce::canonicalize(workspace.path())?.abs();
-    let permission_profile = PermissionProfile::workspace_write()
-        .materialize_project_roots_with_workspace_roots(std::slice::from_ref(&cwd));
+    let roots = [cwd.clone(), dunce::canonicalize(other.path())?.abs()];
+    let target = cwd.join("missing-target");
+    std::fs::create_dir(&target)?;
+    let junction = Command::new("cmd.exe")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(other.path().join(".codex"))
+        .arg(target.as_path())
+        .output()?;
+    assert!(junction.status.success(), "mklink /J failed: {junction:?}");
+    std::fs::remove_dir(&target)?;
+    let permission_profile =
+        PermissionProfile::workspace_write().materialize_project_roots_with_workspace_roots(&roots);
 
     let output = process_exec_tool_call(
         ExecParams {
@@ -638,7 +708,7 @@ async fn windows_elevated_does_not_create_missing_workspace_metadata() -> anyhow
         },
         &permission_profile,
         &cwd,
-        std::slice::from_ref(&cwd),
+        &roots,
         &None,
         /*codex_self_exe*/ &None,
         /*use_legacy_landlock*/ false,
@@ -647,6 +717,7 @@ async fn windows_elevated_does_not_create_missing_workspace_metadata() -> anyhow
     .await?;
 
     assert_eq!(output.exit_code, 0, "sandboxed command should complete");
+    assert!(!target.try_exists()?, "setup created the junction target");
     for name in codex_protocol::permissions::PROTECTED_METADATA_PATH_NAMES {
         let path = cwd.join(name);
         assert!(
@@ -730,13 +801,15 @@ $rules = foreach ($name in @('codex_sandbox_offline_block_inbound', 'codex_sandb
     Ok(())
 }
 
-#[tokio::test]
+#[test]
 #[serial(codex_home)]
-async fn windows_elevated_enforces_deny_read_and_protects_setup_marker() -> anyhow::Result<()> {
-    let _account_guard = WindowsSandboxAccountTestGuard::acquire()?;
+fn windows_elevated_enforces_deny_read_and_protects_setup_marker() -> anyhow::Result<()> {
+    run_elevated_test(&mut Builder::new_current_thread(), check_setup_marker())
+}
+
+async fn check_setup_marker() -> anyhow::Result<()> {
     let codex_home = codex_home_for_windows_sandbox_test("windows-elevated-deny-read-codex-home")?;
     let _codex_home_guard = EnvVarGuard::set("CODEX_HOME", codex_home.path().as_os_str());
-    stage_windows_sandbox_helpers()?;
     let workspace = TempDir::new()?;
     let cwd = dunce::canonicalize(workspace.path())?.abs();
     let glob_secret = cwd.join("secret.env");
@@ -871,15 +944,17 @@ async fn windows_elevated_enforces_deny_read_and_protects_setup_marker() -> anyh
     Ok(())
 }
 
-#[tokio::test]
+#[test]
 #[serial(codex_home)]
-async fn windows_elevated_powershell_preserves_relative_paths() -> anyhow::Result<()> {
-    let _account_guard = WindowsSandboxAccountTestGuard::acquire()?;
+fn windows_elevated_powershell_preserves_relative_paths() -> anyhow::Result<()> {
+    run_elevated_test(&mut Builder::new_current_thread(), check_relative_paths())
+}
+
+async fn check_relative_paths() -> anyhow::Result<()> {
     let codex_home = codex_home_for_windows_sandbox_test(
         "windows-elevated-powershell-relative-paths-codex-home",
     )?;
     let _codex_home_guard = EnvVarGuard::set("CODEX_HOME", codex_home.path().as_os_str());
-    stage_windows_sandbox_helpers()?;
     // The refresh caller must own the helper directory after provisioning protects its DACL.
     std::fs::create_dir_all(codex_windows_sandbox::sandbox_bin_dir(codex_home.path()))?;
 
@@ -942,7 +1017,10 @@ $security.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;${owner})(A;OICI;FA;;;S
         )?;
     }
 
-    let expected = format!("CWD={}\nPUBLIC=public ok", cwd.as_path().display());
+    let expected = format!(
+        "SCRIPT_STARTED\nCWD={}\nPUBLIC=public ok",
+        cwd.as_path().display()
+    );
     let mut attempts = 0;
     loop {
         let output = process_exec_tool_call(
@@ -954,6 +1032,7 @@ $security.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;${owner})(A;OICI;FA;;;S
                     "-NonInteractive",
                     "-Command",
                     r#"$ErrorActionPreference = 'Stop'
+'SCRIPT_STARTED'
 Write-Output ('CWD=' + (Get-Location).ProviderPath)
 Write-Output ('PUBLIC=' + (Get-Content -LiteralPath .\public.txt -Raw).Trim())"#,
                 ]
@@ -978,7 +1057,18 @@ Write-Output ('PUBLIC=' + (Get-Content -LiteralPath .\public.txt -Raw).Trim())"#
             /*use_legacy_landlock*/ false,
             /*stdout_stream*/ None,
         )
-        .await?;
+        .await
+        .inspect_err(|err| {
+            if let CodexErrorDetails::Sandbox(SandboxErr::Timeout { output }) = err.details() {
+                let started = output.stdout.text.lines().any(|line| line == "SCRIPT_STARTED");
+                let location = output.stdout.text.lines().any(|line| line.starts_with("CWD="));
+                let read = output.stdout.text.lines().any(|line| line == "PUBLIC=public ok");
+                let attempt = attempts + 1;
+                eprintln!(
+                    "PowerShell attempt {attempt} timed out. Received markers (start={started}, cwd={location}, public={read})"
+                );
+            }
+        })?;
         if output.exit_code == 0
             && output
                 .stdout
@@ -999,14 +1089,19 @@ Write-Output ('PUBLIC=' + (Get-Content -LiteralPath .\public.txt -Raw).Trim())"#
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test]
 #[serial(codex_home)]
-async fn windows_elevated_unified_exec_enforces_large_recursive_deny_reads() -> anyhow::Result<()> {
-    let _account_guard = WindowsSandboxAccountTestGuard::acquire()?;
+fn windows_elevated_unified_exec_enforces_large_recursive_deny_reads() -> anyhow::Result<()> {
+    run_elevated_test(
+        Builder::new_multi_thread().worker_threads(2),
+        check_recursive_denials(),
+    )
+}
+
+async fn check_recursive_denials() -> anyhow::Result<()> {
     let codex_home =
         codex_home_for_windows_sandbox_test("windows-elevated-tool-runtime-deny-read-codex-home")?;
     let _codex_home_guard = EnvVarGuard::set("CODEX_HOME", codex_home.path().as_os_str());
-    stage_windows_sandbox_helpers()?;
 
     let configured_codex_home = dunce::canonicalize(codex_home.path())?.abs();
     let builder = test_codex()
@@ -1267,17 +1362,23 @@ async fn windows_elevated_unified_exec_enforces_large_recursive_deny_reads() -> 
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test]
 #[serial(codex_home)]
-async fn windows_elevated_approved_git_pull_preserves_deny_read() -> anyhow::Result<()> {
+fn windows_elevated_approved_git_pull_preserves_deny_read() -> anyhow::Result<()> {
+    run_elevated_test(
+        Builder::new_multi_thread().worker_threads(2),
+        check_approved_git_pull(),
+    )
+}
+
+async fn check_approved_git_pull() -> anyhow::Result<()> {
     use EventMsg::ExecApprovalRequest;
+    use EventMsg::ExecCommandBegin;
     use EventMsg::ExecCommandEnd;
     use EventMsg::TurnComplete;
 
-    let _account_guard = WindowsSandboxAccountTestGuard::acquire()?;
     let codex_home = codex_home_for_windows_sandbox_test("windows-elevated-git-pull-deny-read")?;
     let _codex_home_guard = EnvVarGuard::set("CODEX_HOME", codex_home.path().as_os_str());
-    stage_windows_sandbox_helpers()?;
     let home = dunce::canonicalize(codex_home.path())?.abs();
     let builder = test_codex()
         .with_windows_cmd_shell()
@@ -1287,7 +1388,10 @@ async fn windows_elevated_approved_git_pull_preserves_deny_read() -> anyhow::Res
             config.prefer_mxc = false;
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
             config.approvals_reviewer = ApprovalsReviewer::User;
-            config.features.enable(Feature::UnifiedExec).unwrap();
+            config
+                .features
+                .enable(Feature::UnifiedExec)
+                .expect("enable unified exec for the approved Git pull");
             let mut filesystem = FileSystemSandboxPolicy::workspace_write(
                 &[],
                 /*exclude_tmpdir_env_var*/ true,
@@ -1308,7 +1412,7 @@ async fn windows_elevated_approved_git_pull_preserves_deny_read() -> anyhow::Res
                     &filesystem,
                     NetworkSandboxPolicy::Restricted,
                 ))
-                .unwrap();
+                .expect("apply deny-read permissions for the approved Git pull");
         })
         .with_workspace_setup(|cwd, _fs| async move {
             std::fs::write(cwd.join("exact-secret.txt"), "exact secret")?;
@@ -1353,6 +1457,19 @@ async fn windows_elevated_approved_git_pull_preserves_deny_read() -> anyhow::Res
     let bundle_path = bundle.to_str().context("UTF-8 bundle path")?;
     git(upstream, &["bundle", "create", bundle_path, "--all"])?;
 
+    // Provision the sandbox before starting the turn. Otherwise a setup/launch failure
+    // is delivered to the mock model as a tool result without any process to wait for.
+    let config = &harness.test().config;
+    eprintln!("approved Git pull: provisioning the elevated sandbox");
+    codex_core::windows_sandbox::prepare_elevated_sandbox(
+        &config.permissions.effective_permission_profile(),
+        &config.workspace_roots,
+        cwd,
+        &std::env::vars().collect(),
+        codex_home.path(),
+    )
+    .context("provision elevated sandbox for the approved Git pull")?;
+
     let args = json!({"cmd": concat!(
         "git pull --quiet --ff-only .\\upstream.bundle main || exit /b 10 & ",
         "type tracked.txt >NUL || exit /b 11 & ",
@@ -1364,7 +1481,7 @@ async fn windows_elevated_approved_git_pull_preserves_deny_read() -> anyhow::Res
         "yield_time_ms": 30_000, "tty": false, "login": false,
     });
     let call_id = "git-pull";
-    core_test_support::responses::mount_function_call_agent_response(
+    let mocks = core_test_support::responses::mount_function_call_agent_response(
         harness.server(),
         call_id,
         &args.to_string(),
@@ -1378,13 +1495,33 @@ async fn windows_elevated_approved_git_pull_preserves_deny_read() -> anyhow::Res
             text_elements: Vec::new(),
         }]))
         .await?;
-    let approval = wait_for_event(codex, |event| {
-        matches!(event, ExecApprovalRequest(_) | TurnComplete(_))
+    let tool_output = || mocks.completion.function_call_output_text(call_id);
+    // Account-lock contention before the turn counts against nextest's timeout. Report
+    // phase changes as they happen so the last one is visible even on a runner kill.
+    eprintln!("approved Git pull: waiting for the approval request");
+    let event_budget = Duration::from_secs(120);
+    let approval = tokio::time::timeout(event_budget, async {
+        loop {
+            match codex.next_event().await?.msg {
+                ExecApprovalRequest(request) => return anyhow::Ok(request),
+                event @ (TurnComplete(_) | EventMsg::TurnAborted(_) | EventMsg::Error(_)) => {
+                    anyhow::bail!(
+                        "no Git approval before {event:?}; tool output: {:?}",
+                        tool_output()
+                    );
+                }
+                _ => {}
+            }
+        }
     })
-    .await;
-    let ExecApprovalRequest(approval) = approval else {
-        anyhow::bail!("expected approval before git ran: {approval:?}");
-    };
+    .await
+    .with_context(|| {
+        format!(
+            "waiting for Git approval; model requests: {}; tool output: {:?}",
+            mocks.function_call.requests().len(),
+            tool_output(),
+        )
+    })??;
     assert_eq!(approval.call_id, call_id);
     assert!(!fetch_head.exists());
     assert!(!cwd.join("git-and-denials-ok.txt").exists());
@@ -1392,16 +1529,52 @@ async fn windows_elevated_approved_git_pull_preserves_deny_read() -> anyhow::Res
     codex
         .submit(Op::ExecApproval {
             id: approval.effective_approval_id(),
-            turn_id: None,
+            turn_id: Some(approval.turn_id),
             decision: ReviewDecision::Approved,
         })
         .await?;
+    eprintln!("approved Git pull: approval submitted, waiting for the process");
     let mut process_end = None;
     let mut turn_completed = false;
+    let mut process_started = false;
+    // The approved launch can refresh Windows ACLs before it emits ExecCommandBegin.
+    let startup_budget = Duration::from_secs(300);
+    let mut deadline = tokio::time::Instant::now() + startup_budget;
     while process_end.is_none() || !turn_completed {
-        match wait_for_event_with_timeout(codex, |_| true, Duration::from_secs(120)).await {
-            ExecCommandEnd(event) if event.call_id == call_id => process_end = Some(event),
-            TurnComplete(_) => turn_completed = true,
+        let event = tokio::time::timeout_at(deadline, codex.next_event())
+            .await
+            .with_context(|| format!(
+                "waiting after Git approval: started={process_started}, exited={}, turn completed={turn_completed}; tool output: {:?}",
+                process_end.is_some(), tool_output(),
+            ))??;
+        match event.msg {
+            ExecCommandBegin(event) if event.call_id == call_id && !process_started => {
+                eprintln!("approved Git pull: process started");
+                process_started = true;
+                deadline = tokio::time::Instant::now() + event_budget;
+            }
+            ExecCommandEnd(event) if event.call_id == call_id => {
+                eprintln!("approved Git pull: process exited with {}", event.exit_code);
+                process_end = Some(event);
+            }
+            TurnComplete(turn) => {
+                anyhow::ensure!(turn.error.is_none(), "Git turn failed: {:?}", turn.error);
+                // A yielded process may finish after the turn. A launch failure cannot:
+                // no command started, so its ExecCommandEnd would never arrive.
+                anyhow::ensure!(
+                    process_started || process_end.is_some(),
+                    "Git did not launch after approval; tool output: {:?}",
+                    tool_output(),
+                );
+                eprintln!("approved Git pull: turn completed");
+                turn_completed = true;
+            }
+            event @ (EventMsg::TurnAborted(_) | EventMsg::Error(_)) => {
+                anyhow::bail!(
+                    "approved Git turn failed: {event:?}; tool output: {:?}",
+                    tool_output()
+                )
+            }
             ExecApprovalRequest(request) => {
                 anyhow::bail!("unexpected additional Git approval: {request:?}")
             }
