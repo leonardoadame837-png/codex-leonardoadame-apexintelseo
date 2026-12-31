@@ -30,7 +30,7 @@ test = [
   "pytest>=8.0",
   "uvicorn>=0.31.1",
   "websockets>=15,<17",
-  "datamodel-code-generator==0.64.0",
+  "datamodel-code-generator==0.81.0",
   { include-group = "format" },
 ]
 dev = [
